@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "BlockCopy — HTML + CSS блоков",
   "short_name": "BlockCopy",
-  "version": "1.0.1",
+  "version": "1.2.0",
   "description": "Выделяйте блоки на странице и копируйте их HTML вместе со всем реально влияющим CSS.",
   "action": {
     "default_title": "BlockCopy (Alt+Shift+B)",
