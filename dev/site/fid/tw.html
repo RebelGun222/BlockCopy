@@ -1,0 +1,28 @@
+<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8">
+<style>
+@layer base, utilities;
+@layer base { html { font-size: 18px; } body { margin: 0; font-family: Georgia, serif; background: #f8fafc; color: #0f172a; } }
+*, ::before, ::after { --tw-ring-offset-shadow: 0 0 #0000; --tw-ring-shadow: 0 0 #0000; --tw-shadow: 0 0 #0000; box-sizing: border-box; }
+@layer utilities {
+  .shadow-lg { --tw-shadow: 0 10px 15px -3px rgb(0 0 0 / .25), 0 4px 6px -4px rgb(0 0 0 / .2);
+    box-shadow: var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow); }
+  .ring { --tw-ring-shadow: 0 0 0 3px rgb(59 130 246 / .5); }
+  .rounded-xl { border-radius: .75rem; }
+  .p-6 { padding: 1.5rem; }
+}
+.band { background: #1e293b; padding: 48px 0; }
+.band .row { display: flex; gap: 24px; justify-content: center; align-items: stretch; }
+.tile { width: 260px; background: white; color: #0f172a; }
+.tile h4 { margin: 0 0 .5rem; font-size: 1.1rem; }
+.tile .pic { height: 90px; border-radius: .5rem; background-size: cover; background-position: center; margin-bottom: .75rem; }
+.btn { display: inline-block; padding: .5em 1.2em; border-radius: 999px; background: #2563eb; color: #fff; text-decoration: none;
+  &:hover { background: #1d4ed8; } }
+[data-theme="light"] .tile { border: 1px solid #e2e8f0; }
+.glass { background: rgb(255 255 255 / .08); color: #e2e8f0; border: 1px solid rgb(255 255 255 / .15); }
+</style></head><body>
+<div class="band"><div class="row">
+  <div class="tile shadow-lg rounded-xl p-6" id="t1"><div class="pic" style="background-image:url(img/hero.svg)"></div><h4>Tailwind тень</h4><a class="btn" href="#">Кнопка</a></div>
+  <div class="tile shadow-lg ring rounded-xl p-6" id="t2"><h4>Тень + ring</h4><p style="margin:0">Текст подлиннее, чтобы карточки были разной высоты и flex растягивал их.</p></div>
+  <div class="glass rounded-xl p-6" id="t3" style="width:260px"><h4 style="margin:0">Стекло</h4>Полупрозрачный фон — виден только на фоне секции.</div>
+</div></div>
+</body></html>

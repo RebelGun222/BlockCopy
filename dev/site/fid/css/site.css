@@ -1,0 +1,15 @@
+:root { --shadow-rgb: 0 0 0; --shadow: 0 1.2rem 3rem rgb(var(--shadow-rgb) / .55); --accent: #22c55e;
+        --pattern: url(../img/dots.svg); color-scheme: light dark; }
+html { font-size: 62.5%; box-sizing: border-box; }
+*, *::before, *::after { box-sizing: inherit; }
+body { margin: 0; font: 1.6rem/1.5 Arial, sans-serif; background: #0d1117; color: #e6edf3; }
+.section { padding: 4rem; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2.4rem; max-width: 1000px; margin: 0 auto; }
+.card { position: relative; padding: 2.4rem; border-radius: 1.2rem; border: 1px solid #30363d; }
+body.theme-dark .card { background: #161b22; box-shadow: var(--shadow); }
+.card h3 { margin: 0 0 .8rem; font-size: 2.2rem; color: var(--accent); }
+.card p { margin: 0; font-size: 1.4rem; color: light-dark(#333, #9da7b3); }
+.card::before { content: ""; position: absolute; inset: -1px; border-radius: inherit; box-shadow: 0 0 0 .3rem rgba(56,139,253,.25); pointer-events: none; }
+body.theme-dark .card--pattern { background-image: var(--pattern); background-size: 2rem 2rem; }
+body.theme-dark .card--hero { background: linear-gradient(135deg, rgba(0,0,0,.2), rgba(0,0,0,.6)), image-set(url("../img/hero.svg") 1x) center / cover no-repeat; }
+.badge { display: inline-block; margin-top: 1.2rem; padding: .4rem 1rem; border-radius: 99px; background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent); font-size: 1.2rem; }
