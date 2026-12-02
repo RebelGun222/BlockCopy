@@ -21,7 +21,7 @@
   const has = (n) => typeof window[n] !== 'undefined';
 
   const state = {
-    paused: false, sel: [], anchor: null, hover: null, scope: null, drag: null, swallow: false,
+    paused: false, sel: [], anchor: null, hover: null, scope: null, rootScope: null, drag: null, swallow: false,
     tab: 'all', out: null, opts: { ...DEFAULT_OPTS },
     ui: { x: null, y: 16, w: 460, h: 420, min: false },
   };
@@ -53,7 +53,8 @@
     }
     return el;
   }
-  const rootScope = () => collapse(document.body);
+  // корневой уровень кэшируется в state.rootScope, чтобы draw() не пересчитывал его каждый кадр
+  const rootScope = () => (state.rootScope = collapse(document.body));
 
   // Элемент текущего уровня под курсором
   function targetAt(x, y, deep) {
@@ -80,9 +81,11 @@
 
   const docOrder = (a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
 
+  // O(n log n): после сортировки вложенный элемент идёт сразу за своим предком
   function getRoots() {
-    const s = state.sel.filter((e) => e.isConnected);
-    return s.filter((e) => !s.some((o) => o !== e && o.contains(e))).sort(docOrder);
+    const s = state.sel.filter((e) => e.isConnected).sort(docOrder), out = [];
+    for (const e of s) { const last = out[out.length - 1]; if (!last || !last.contains(e)) out.push(e); }
+    return out;
   }
 
   // ───────────────────────── строки CSS ─────────────────────────
@@ -148,18 +151,36 @@
       else if (ch === ')' || ch === ']') depth--;
       else if (!depth && (ch === ' ' || ch === '>' || ch === '+' || ch === '~')) cut = i + 1;
     }
-    let c = sel.slice(cut), prev;
-    do { prev = c; c = c.replace(/\([^()]*\)/g, ''); } while (c !== prev);
-    c = c.replace(/\[[^\]]*\]/g, '');
+    const strip = (x) => { let prev; do { prev = x; x = x.replace(/\([^()]*\)/g, ''); } while (x !== prev); return x.replace(/\[[^\]]*\]/g, ''); };
+    const c = strip(sel.slice(cut));
     const cls = [...c.matchAll(/\.([\w-]+)/g)].map((m) => m[1]);
     const id = (c.match(/#([\w-]+)/) || [])[1] || null;
     const tag = (c.match(/^([a-zA-Z][\w-]*)/) || [])[1];
-    if (!cls.length && !id && !tag) return null;
-    return { cls, id, tag: tag ? tag.toLowerCase() : null };
+    // левая часть: каждый токен должен найтись у предков/соседей области (см. contextTokens)
+    const anc = [];
+    const left = cut ? strip(sel.slice(0, cut)) : '';
+    if (left && !left.includes('|')) {
+      for (const comp of left.split(/[\s>+~]+/)) {
+        if (!comp) continue;
+        const t = comp.match(/^([a-zA-Z][\w-]*)/);
+        if (t) anc.push(t[1].toLowerCase());
+        for (const x of comp.matchAll(/([.#])([\w-]+)/g)) anc.push(x[1] + x[2]);
+      }
+    }
+    if (!cls.length && !id && !tag && !anc.length) return null;
+    return { cls, id, tag: tag ? tag.toLowerCase() : null, anc };
   }
-  const reqOk = (q, R) => (!q.tag || R.tags.has(q.tag)) && (!q.id || R.ids.has(q.id)) && q.cls.every((c) => R.cls.has(c));
+  const reqOk = (q, R, S) => (!q.tag || R.tags.has(q.tag)) && (!q.id || R.ids.has(q.id)) && q.cls.every((c) => R.cls.has(c))
+    && q.anc.every((t) => S.has(t));
 
+  // Разбор селектора кэшируется: одни и те же селекторы повторяются в разных @media и при пересборке модели
+  const partCache = new Map();
   function parsePart(text) {
+    let p = partCache.get(text);
+    if (p === undefined) { p = parsePartRaw(text); if (partCache.size > 50000) partCache.clear(); partCache.set(text, p); }
+    return p;
+  }
+  function parsePartRaw(text) {
     let pseudo = '';
     let t = text.replace(PSEUDO_EL_RE, (m, a, b) => { pseudo = pseudo || (a || b).toLowerCase(); return ''; });
     let dyn = false;
@@ -335,6 +356,24 @@
     return out;
   }
 
+  // Токены (.класс, #id, тег), которые могут встретиться в левой части селектора:
+  // элементы области, их предки и соседи предков/корней (для + и ~)
+  function contextTokens(roots, R) {
+    const S = new Set();
+    for (const c of R.cls) S.add('.' + c);
+    for (const i of R.ids) S.add('#' + i);
+    for (const t of R.tags) S.add(t);
+    const addEl = (el) => { S.add(el.localName.toLowerCase()); if (el.id) S.add('#' + el.id); for (const c of el.classList) S.add('.' + c); };
+    const seen = new Set();
+    for (const r of roots) {
+      for (let a = r; a && !seen.has(a); a = a.parentElement) {
+        seen.add(a); addEl(a);
+        for (let s = a.previousElementSibling; s; s = s.previousElementSibling) addEl(s);
+      }
+    }
+    return S;
+  }
+
   function cssOut(items, min) {
     const out = [], stack = [];
     const ind = (n) => (min ? '' : '  '.repeat(n));
@@ -422,13 +461,13 @@
     const els = [], idx = new Map(), R = { cls: new Set(), ids: new Set(), tags: new Set() };
     for (const r of roots) {
       for (const el of [r, ...r.querySelectorAll('*')]) {
-        if (idx.has(el)) continue;
         idx.set(el, els.length); els.push(el);
         R.tags.add(el.localName.toLowerCase());
         if (el.id) R.ids.add(el.id);
         for (const c of el.classList) R.cls.add(c);
       }
     }
+    const S = contextTokens(roots, R);
 
     // кандидаты каскада: ключ = элемент|псевдоэлемент|свойство
     const cand = new Map(), stSel = new Map(), dySel = new Map(), kept = new Map();
@@ -440,7 +479,7 @@
       for (const p of e.parts) {
         if (p.dyn && !o.states) continue;
         if (p.pseudo && !o.pseudo) continue;
-        if (p.req && !reqOk(p.req, R)) continue;
+        if (p.req && !reqOk(p.req, R, S)) continue;
         const found = matchIn(roots, p.test);
         if (!found.length) continue;
         if (p.dyn || e.nested) { addTo(dySel, e, p.text); continue; } // состояния — целиком
@@ -644,7 +683,7 @@
   }
 
   // ───────────────────────── отрисовка оверлея ─────────────────────────
-  let raf = 0;
+  let raf = 0, lastLbl = '';
   const sched = () => { if (!raf) raf = requestAnimationFrame(draw); };
 
   function showBox(b, r) {
@@ -655,8 +694,12 @@
   function draw() {
     raf = 0;
     const live = !state.paused;
+    if (pendingMove) {
+      const pm = pendingMove; pendingMove = null;
+      if (live && !state.drag) state.hover = targetAt(pm.x, pm.y, pm.alt);
+    }
     const sc = state.scope;
-    showBox(scpBox, live && sc && sc !== rootScope() && sc.isConnected ? rectOf(sc) : null);
+    showBox(scpBox, live && sc && sc !== state.rootScope && sc.isConnected ? rectOf(sc) : null);
     const s = state.sel.filter((e) => e.isConnected).slice(0, 600);
     while (selBoxes.length < s.length) { const b = document.createElement('div'); b.className = 'box sel'; root.insertBefore(b, panel); selBoxes.push(b); }
     selBoxes.forEach((b, i) => showBox(b, i < s.length ? rectOf(s[i]) : null));
@@ -665,7 +708,8 @@
     const hr = h ? rectOf(h) : null;
     showBox(hovBox, hr);
     if (hr) {
-      lbl.innerHTML = `<b>${esc(labelOf(h))}</b><s>${Math.round(hr.width)}×${Math.round(hr.height)}</s>`;
+      const lt = `<b>${esc(labelOf(h))}</b><s>${Math.round(hr.width)}×${Math.round(hr.height)}</s>`;
+      if (lt !== lastLbl) { lbl.innerHTML = lt; lastLbl = lt; }
       lbl.style.display = 'block';
       const ly = hr.top > 22 ? hr.top - 21 : Math.min(hr.bottom + 3, innerHeight - 20);
       lbl.style.left = Math.max(2, Math.min(hr.left, innerWidth - lbl.offsetWidth - 4)) + 'px';
@@ -729,6 +773,8 @@
   const ours = (e) => e.target === host;
   const block = (e) => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };
 
+  // mousemove приходит чаще кадра — elementFromPoint считаем максимум раз за кадр (в draw)
+  let pendingMove = null;
   function onMove(e) {
     if (state.paused) return;
     const d = state.drag;
@@ -736,9 +782,9 @@
       if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5) d.moved = true;
       if (d.moved) { d.cx = e.clientX; d.cy = e.clientY; sched(); return; }
     }
-    if (ours(e)) { if (state.hover) { state.hover = null; sched(); } return; }
-    const t = targetAt(e.clientX, e.clientY, e.altKey);
-    if (t !== state.hover) { state.hover = t; sched(); }
+    if (ours(e)) { pendingMove = null; if (state.hover) { state.hover = null; sched(); } return; }
+    pendingMove = { x: e.clientX, y: e.clientY, alt: e.altKey };
+    sched();
   }
   function onDown(e) {
     if (state.paused || ours(e) || e.button !== 0) return;
@@ -838,7 +884,7 @@
     mo.disconnect();
     for (const r of getRoots()) mo.observe(r, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'id', 'src', 'href', 'srcset'] });
     if (!state.sel.length) { compSeq++; clearTimeout(compT); state.out = null; panel.classList.remove('busy'); render(); return; }
-    schedCompute(90);
+    schedCompute(model && model.sig === sigOf(sheetList()) ? 16 : 60);
   }
   function schedCompute(delay) { clearTimeout(compT); compT = setTimeout(runCompute, delay); }
   async function runCompute() {
@@ -890,11 +936,17 @@
     stat.textContent = `${roots} ${plural(roots, 'блок', 'блока', 'блоков')} · ${o.nRules} ${plural(o.nRules, 'правило', 'правила', 'правил')} · ${kb(o.full.length)}`;
     warn.hidden = !o.failed;
     if (o.failed) warn.textContent = `Не удалось прочитать ${o.failed} CSS-файл(ов) — часть стилей может отсутствовать.`;
-    const big = o.full.length > 400000;
-    const t = state.tab;
-    code.innerHTML = t === 'html' ? (big ? esc(o.html) : hlHtml(o.html))
+    code.innerHTML = highlighted(o, state.tab);
+  }
+
+  // подсветка считается один раз на результат и вкладку; огромный вывод — без подсветки (дорого для DOM)
+  function highlighted(o, t) {
+    const c = o.hl || (o.hl = {});
+    if (c[t] != null) return c[t];
+    const big = o.full.length > 200000;
+    return (c[t] = t === 'html' ? (big ? esc(o.html) : hlHtml(o.html))
       : t === 'css' ? (big ? esc(o.css) : hlCss(o.css))
-      : big ? esc(o.full) : `${hlHtml(o.html)}\n${hlHtml('<style>')}\n${hlCss(o.css)}\n${hlHtml('</style>')}`;
+      : big ? esc(o.full) : `${hlHtml(o.html)}\n${hlHtml('<style>')}\n${hlCss(o.css)}\n${hlHtml('</style>')}`);
   }
 
   function renderCrumbs() {
@@ -983,7 +1035,7 @@
     state.ui.x = x; state.ui.y = y;
   }
   function setMin(v) { state.ui.min = v; panel.classList.toggle('min', v); place(state.ui.x, state.ui.y); saveUI(); }
-  function onResize() { place(state.ui.x, state.ui.y); sched(); }
+  function onResize() { place(state.ui.x, state.ui.y); rootScope(); sched(); }
 
   hd.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || e.target.closest('button')) return;
@@ -1039,6 +1091,8 @@
   render();
   ro.observe(panel);
   try { chrome.runtime.sendMessage({ t: 'badge', on: true }); } catch { /* */ }
+  // модель стилей строим заранее, пока пользователь наводит курсор, — первый клик сразу даёт результат
+  (window.requestIdleCallback || setTimeout)(() => { if (host.isConnected) ensureModel().catch(() => {}); }, { timeout: 600 });
   try {
     chrome.storage.local.get('blockcopy_ui').then(({ blockcopy_ui: s }) => {
       if (!s || !host.isConnected) return;
