@@ -5,26 +5,52 @@
 <title>BlockCopy — превью</title>
 <style>
   html, body { margin: 0; height: 100%; background: #0f1013; font: 12px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #c9ccd3; }
-  .bar { height: 40px; display: flex; align-items: center; gap: 6px; padding: 0 14px; border-bottom: 1px solid #24262c; background: #16171b; }
-  .bar b { color: #fff; margin-right: 10px; }
-  .bar span { flex: 1; color: #8b8f99; }
+  .bar { min-height: 44px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 14px; border-bottom: 1px solid #24262c; background: #16171b; box-sizing: border-box; }
+  .bar b { color: #fff; margin-right: 4px; }
+  .info { flex: 1; min-width: 120px; color: #8b8f99; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .info a { color: #8b8f99; }
+  .grp { display: flex; background: #1e1f24; border-radius: 7px; padding: 2px; gap: 1px; }
   button { all: unset; cursor: pointer; padding: 4px 10px; border-radius: 6px; background: #1e1f24; color: #c9ccd3; }
+  .grp button { padding: 3px 9px; border-radius: 5px; }
   button:hover { background: #2a2c33; color: #fff; }
-  button.on { background: #4f8cff; color: #fff; }
-  .stage { height: calc(100% - 41px); overflow: auto; display: flex; justify-content: center; }
-  iframe { border: 0; background: #fff; width: 100%; height: 100%; transition: width .2s; }
+  button.on { background: #2e3037; color: #fff; }
+  button.pri { background: #4f8cff; color: #fff; }
+  button.pri:hover { background: #6a9eff; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #4f8cff; outline-offset: 1px; }
+  input { all: unset; width: 54px; padding: 3px 6px; border-radius: 5px; background: #111215; color: #fff; text-align: right; }
+  .sep { width: 1px; height: 20px; background: #2b2d34; margin: 0 2px; }
+  .stage { height: calc(100% - 45px); overflow: auto; display: flex; justify-content: center; align-items: flex-start; }
+  .stage.dark { background: #0b0c0e; }
+  .stage.checker { background: #2a2b30; }
+  .stage.light { background: #24252a; }
+  iframe { border: 0; width: 100%; height: 100%; transition: width .2s; background: transparent; }
+  .stage:not(.full) iframe { box-shadow: 0 0 0 1px #2b2d34, 0 10px 30px rgba(0,0,0,.35); }
+  .size { color: #5c606b; font-variant-numeric: tabular-nums; }
+  .toast { position: fixed; left: 50%; bottom: 18px; transform: translate(-50%, 8px); opacity: 0; transition: .15s; background: #2e3037; color: #fff; padding: 7px 14px; border-radius: 8px; pointer-events: none; }
+  .toast.on { opacity: 1; transform: translate(-50%, 0); }
+  .empty { padding: 40px; color: #8b8f99; font-size: 14px; }
 </style>
 </head>
 <body>
   <div class="bar">
     <b>BlockCopy · превью</b>
-    <span id="info"></span>
-    <button data-w="375">375</button>
-    <button data-w="768">768</button>
-    <button data-w="1280">1280</button>
-    <button data-w="100%" class="on">100%</button>
+    <span class="info" id="info"></span>
+    <div class="grp" id="widths" title="Ширина области (клавиши 1–4)">
+      <button data-w="375">375</button><button data-w="768">768</button><button data-w="1280">1280</button><button data-w="100%">100%</button>
+    </div>
+    <input id="custom" type="number" min="200" max="3840" step="10" placeholder="px" title="Своя ширина, px (Enter)">
+    <span class="size" id="size"></span>
+    <span class="sep"></span>
+    <div class="grp" id="bgs" title="Фон под блоком (B — переключить)">
+      <button data-bg="light">Белый</button><button data-bg="dark">Тёмный</button><button data-bg="checker">Шахматка</button>
+    </div>
+    <span class="sep"></span>
+    <button id="copy" title="Скопировать HTML + CSS (Ctrl+C)">Копировать</button>
+    <button id="dl" title="Скачать .html (Ctrl+S)">Скачать</button>
+    <button id="pen" class="pri" title="Открыть в CodePen для правки">CodePen ↗</button>
   </div>
-  <div class="stage"><iframe id="f" sandbox="allow-same-origin"></iframe></div>
+  <div class="stage" id="stage"><iframe id="f" sandbox="allow-same-origin" title="Результат"></iframe></div>
+  <div class="toast" id="toast"></div>
   <script src="preview.js"></script>
 </body>
 </html>

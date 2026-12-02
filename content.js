@@ -14,7 +14,8 @@
     'word-spacing', 'text-align', 'text-transform', 'text-indent', 'white-space', 'direction',
     '-webkit-font-smoothing', 'text-rendering', 'font-feature-settings'];
   const BORING = new Set(['normal', 'start', 'none', 'auto', '0px', 'ltr', 'visible']);
-  const DEFAULT_OPTS = { states: true, pseudo: true, responsive: true, inherit: true, ancestors: true, assets: true, minify: false };
+  const DEFAULT_OPTS = { states: true, pseudo: true, responsive: true, inherit: true, ancestors: true, assets: true, minify: false, wrap: false };
+  const UI_ONLY_OPTS = new Set(['wrap']); // не требуют пересчёта
   const PSEUDO_EL_RE = /::([\w-]+)(?:\([^)]*\))?|:(before|after|first-line|first-letter)(?![\w-])/gi;
   const DYN_RE = /:(?:hover|active|focus-visible|focus-within|focus|visited|target|any-link|link)(?![\w-])/gi;
   const FRAG = document.createDocumentFragment();
@@ -22,7 +23,7 @@
 
   const state = {
     paused: false, sel: [], anchor: null, hover: null, scope: null, rootScope: null, drag: null, swallow: false,
-    tab: 'all', out: null, opts: { ...DEFAULT_OPTS },
+    tab: 'all', out: null, opts: { ...DEFAULT_OPTS }, hist: [], fut: [], help: false,
     ui: { x: null, y: 16, w: 460, h: 420, min: false },
   };
 
@@ -572,6 +573,8 @@
     play: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.5v9a.5.5 0 0 0 .77.42l7-4.5a.5.5 0 0 0 0-.84l-7-4.5A.5.5 0 0 0 5 3.5z"/></svg>',
     gear: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M14.2 8h-1.6M3.4 8H1.8M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1M12.4 12.4l-1.1-1.1M4.7 4.7 3.6 3.6"/></svg>',
     min: '<svg viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.6"><path d="M4 8h8"/></svg>',
+    undo: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 4 2.5 7l3 3"/><path d="M2.5 7h7a4 4 0 0 1 0 8H7"/></svg>',
+    help: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6.2"/><path d="M6.3 6.2a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.6-.7 1.1v.4"/><circle cx="8" cy="11.6" r=".5" fill="currentColor"/></svg>',
     close: '<svg viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.6"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>',
   };
 
@@ -599,7 +602,7 @@
   .sp{flex:1}
   button{all:unset;cursor:pointer;box-sizing:border-box}
   .ib{width:26px;height:26px;display:grid;place-items:center;border-radius:6px;color:#9a9ea8;flex:none}
-  .ib:hover{background:#24262c;color:#fff}.ib.on{color:#4f8cff}
+  .ib:hover{background:#24262c;color:#fff}.ib.on{color:#4f8cff}.ib.dis{opacity:.3;pointer-events:none}
   .ib svg{width:15px;height:15px}
   .bd{display:flex;flex-direction:column;min-height:0;flex:1}
   .cr{display:flex;align-items:center;gap:1px;padding:5px 10px;font:11px/18px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#5c606b;white-space:nowrap;overflow:hidden;border-bottom:1px solid #24262c;flex:none}
@@ -627,13 +630,21 @@
   .emp kbd{font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#24262c;color:#d9dbe1;border-radius:4px;padding:0 5px;white-space:nowrap}
   .warn{padding:4px 12px;font-size:11px;color:#f5a524;background:#1d1a12;flex:none}
   .warn[hidden]{display:none}
+  .code.wrap{white-space:pre-wrap;word-break:break-all}
+  .toast{position:absolute;left:50%;bottom:12px;transform:translate(-50%,8px);opacity:0;pointer-events:none;background:#2e3037;color:#fff;padding:6px 12px;border-radius:7px;font-size:11.5px;box-shadow:0 6px 18px rgba(0,0,0,.35);transition:opacity .15s,transform .15s;white-space:nowrap;max-width:90%;overflow:hidden;text-overflow:ellipsis}
+  .toast.on{opacity:1;transform:translate(-50%,0)}.toast.err{background:#e5484d}
+  .emp h4{margin:0 0 4px;color:#d9dbe1;font-size:12px;font-weight:600}
   `;
 
   const OPTS_LABELS = [
-    ['states', ':hover, :focus и др.'], ['pseudo', '::before / ::after'],
-    ['responsive', 'Все @media (адаптив)'], ['inherit', 'Наследуемое от родителя'],
-    ['ancestors', 'Родители для селекторов'], ['assets', '@font-face, @keyframes'],
-    ['minify', 'Сжатый CSS'],
+    ['states', ':hover, :focus и др.', 'Добавлять правила состояний: наведение, фокус, активная ссылка'],
+    ['pseudo', '::before / ::after', 'Добавлять псевдоэлементы, которые подходят к выбранным элементам'],
+    ['responsive', 'Все @media (адаптив)', 'Включать медиа-запросы для всех ширин экрана, а не только для текущей'],
+    ['inherit', 'Наследуемое от родителя', 'Перенести на обёртку шрифт, цвет, межстрочный интервал родителя'],
+    ['ancestors', 'Родители для селекторов', 'Добавлять пустые оболочки предков, если правило вида .page .card их требует'],
+    ['assets', '@font-face, @keyframes', 'Подтягивать используемые шрифты и анимации'],
+    ['minify', 'Сжатый CSS', 'Без отступов и переносов — меньше размер'],
+    ['wrap', 'Перенос строк', 'Переносить длинные строки в окне кода (на результат не влияет)'],
   ];
 
   const host = document.createElement('blockcopy-ui');
@@ -644,7 +655,9 @@
   <div class="panel">
     <div class="hd">
       <span class="dot"></span><span class="ttl">BlockCopy</span><span class="st"></span><span class="sp"></span>
+      <button class="ib" data-a="undo" title="Отменить выбор (Ctrl+Z)">${ICON.undo}</button>
       <button class="ib" data-a="pause" title="Пауза — работа со страницей (P)">${ICON.pause}</button>
+      <button class="ib" data-a="help" title="Горячие клавиши (H или ?)">${ICON.help}</button>
       <button class="ib" data-a="opts" title="Настройки">${ICON.gear}</button>
       <button class="ib" data-a="min" title="Свернуть (двойной клик по шапке)">${ICON.min}</button>
       <button class="ib" data-a="close" title="Закрыть">${ICON.close}</button>
@@ -652,22 +665,28 @@
     <div class="bd">
       <div class="cr"></div>
       <div class="bar">
-        <div class="tabs"><button data-tab="all" class="on">Всё</button><button data-tab="html">HTML</button><button data-tab="css">CSS</button></div>
+        <div class="tabs"><button data-tab="all" class="on" title="HTML + CSS (1)">Всё</button><button data-tab="html" title="Только HTML (2)">HTML</button><button data-tab="css" title="Только CSS (3)">CSS</button></div>
         <span class="sp"></span>
-        <button class="btn" data-a="preview" title="Открыть результат в новой вкладке">Превью</button>
-        <button class="btn" data-a="save" title="Сохранить .html">Сохранить</button>
-        <button class="btn pri" data-a="copy" title="Копировать (Ctrl+C)">Копировать</button>
+        <button class="btn" data-a="preview" title="Открыть результат во вкладке превью (V)">Превью</button>
+        <button class="btn" data-a="save" title="Скачать готовый .html (S)">Сохранить</button>
+        <button class="btn pri" data-a="copy" title="Копировать активную вкладку (Ctrl+C)">Копировать</button>
       </div>
-      <div class="opt" hidden>${OPTS_LABELS.map(([k, l]) => `<label><input type="checkbox" data-o="${k}">${l}</label>`).join('')}</div>
+      <div class="opt" hidden>${OPTS_LABELS.map(([k, l, t]) => `<label title="${t}"><input type="checkbox" data-o="${k}">${l}</label>`).join('')}</div>
       <div class="warn" hidden></div>
       <div class="emp">
-        <div><kbd>Клик</kbd> выбрать блок</div>
-        <div><kbd>Ctrl/Shift + клик</kbd> несколько · <kbd>тянуть ЛКМ</kbd> рамкой</div>
+        <h4>Как выбирать</h4>
+        <div><kbd>Клик</kbd> выбрать блок · <kbd>Ctrl + клик</kbd> добавить/убрать</div>
+        <div><kbd>Shift + клик</kbd> диапазон соседей · <kbd>тянуть ЛКМ</kbd> рамкой</div>
         <div><kbd>Двойной клик</kbd> войти внутрь · <kbd>Esc</kbd> уровень выше</div>
-        <div><kbd>Alt</kbd> самый глубокий элемент · <kbd>↑</kbd><kbd>↓</kbd> родитель / потомок</div>
-        <div><kbd>P</kbd> пауза · <kbd>Ctrl+C</kbd> копировать</div>
+        <div><kbd>Alt</kbd> самый глубокий элемент под курсором</div>
+        <div><kbd>↑</kbd><kbd>↓</kbd> родитель / потомок · <kbd>←</kbd><kbd>→</kbd> соседний блок</div>
+        <div><kbd>Ctrl+Z</kbd> отменить · <kbd>Ctrl+Shift+Z</kbd> вернуть</div>
+        <h4>Результат</h4>
+        <div><kbd>Ctrl+C</kbd> копировать · <kbd>S</kbd> сохранить · <kbd>V</kbd> превью</div>
+        <div><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> вкладки · <kbd>P</kbd> пауза · <kbd>H</kbd> эта справка</div>
       </div>
       <pre class="code" hidden></pre>
+      <div class="toast"></div>
     </div>
   </div>`;
   document.documentElement.appendChild(host);
@@ -720,8 +739,44 @@
   }
 
   // ───────────────────────── выделение ─────────────────────────
-  function setSel(list) { state.sel = [...new Set(list.filter(Boolean))]; changed(); }
-  function toggleSel(el) { const i = state.sel.indexOf(el); if (i >= 0) state.sel.splice(i, 1); else state.sel.push(el); changed(); }
+  const sameSel = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  function setSel(list, noHist) {
+    const next = [...new Set(list.filter(Boolean))];
+    if (sameSel(next, state.sel)) return;
+    if (!noHist) { state.hist.push(state.sel); if (state.hist.length > 100) state.hist.shift(); state.fut = []; }
+    state.sel = next; changed();
+  }
+  function toggleSel(el) { const i = state.sel.indexOf(el); setSel(i >= 0 ? state.sel.filter((x) => x !== el) : [...state.sel, el]); }
+  function undo(redo) {
+    const from = redo ? state.fut : state.hist, to = redo ? state.hist : state.fut;
+    while (from.length) {
+      const prev = from.pop().filter((e) => e.isConnected);
+      if (sameSel(prev, state.sel)) continue;
+      to.push(state.sel);
+      setSel(prev, true);
+      if (prev[0]) { fixScope(prev[0]); reveal(prev[0]); }
+      toast(redo ? 'Выбор возвращён' : 'Выбор отменён');
+      return;
+    }
+    toast(redo ? 'Нечего возвращать' : 'Нечего отменять');
+  }
+  // прокрутить к блоку, если он вне экрана
+  function reveal(el) {
+    const r = rectOf(el);
+    if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  function siblingOf(x, dir) {
+    for (let s = dir < 0 ? x.previousElementSibling : x.nextElementSibling; s; s = dir < 0 ? s.previousElementSibling : s.nextElementSibling) {
+      if (SKIP_TAGS.has(s.tagName) || s === host) continue;
+      if (s.getClientRects().length || getComputedStyle(s).display === 'contents') return s;
+    }
+    return x;
+  }
+  function moveSel(fn) {
+    const next = state.sel.map(fn);
+    setSel(next);
+    if (state.sel[0]) { fixScope(state.sel[0]); reveal(state.sel[0]); state.anchor = state.sel[state.sel.length - 1]; }
+  }
   function rangeSel(el) {
     const a = state.anchor;
     if (a && a.isConnected && a.parentElement && a.parentElement === el.parentElement) {
@@ -830,18 +885,34 @@
     const mod = e.ctrlKey || e.metaKey;
     if (e.code === 'KeyP' && !mod && !e.altKey) { block(e); togglePause(); return; }
     if (state.paused) return;
+    const plain = !mod && !e.altKey;
     if (e.key === 'Escape') {
       block(e);
-      if (!scopeUp()) { if (state.sel.length) setSel([]); else destroy(); }
+      if (state.help) setHelp(false);
+      else if (!scopeUp()) { if (state.sel.length) setSel([]); else destroy(); }
     } else if (e.key === 'ArrowUp' && state.sel.length) {
       block(e);
-      const ups = state.sel.map((x) => { const p = x.parentElement; return !p || p === document.body || p === document.documentElement ? x : p; });
-      setSel(ups); fixScope(state.sel[0]);
+      moveSel((x) => { const p = x.parentElement; return !p || p === document.body || p === document.documentElement ? x : p; });
     } else if (e.key === 'ArrowDown' && state.sel.length) {
       block(e);
-      setSel(state.sel.map((x) => visibleKids(x)[0] || x)); fixScope(state.sel[0]);
+      moveSel((x) => visibleKids(x)[0] || x);
+    } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && state.sel.length) {
+      block(e);
+      moveSel((x) => siblingOf(x, e.key === 'ArrowLeft' ? -1 : 1));
+    } else if (mod && e.code === 'KeyZ') {
+      block(e); undo(e.shiftKey);
+    } else if (mod && e.code === 'KeyY') {
+      block(e); undo(true);
     } else if (mod && e.code === 'KeyC' && state.out && !String(getSelection())) {
       block(e); doCopy();
+    } else if (plain && /^Digit[123]$/.test(e.code)) {
+      block(e); setTab(['all', 'html', 'css'][+e.code.slice(5) - 1]);
+    } else if (plain && e.code === 'KeyS' && state.out) {
+      block(e); doSave();
+    } else if (plain && e.code === 'KeyV' && state.out) {
+      block(e); doPreview();
+    } else if (plain && (e.code === 'KeyH' || e.key === '?')) {
+      block(e); setHelp(!state.help);
     }
   }
   const stopOnly = (e) => { if (!state.paused && !ours(e)) e.stopPropagation(); };
@@ -929,7 +1000,10 @@
 
   function render() {
     const o = state.out;
-    emp.hidden = !!o; code.hidden = !o;
+    emp.hidden = !!o && !state.help; code.hidden = !o || state.help;
+    code.classList.toggle('wrap', !!state.opts.wrap);
+    $('[data-a="help"]', root).classList.toggle('on', state.help);
+    $('[data-a="undo"]', root).classList.toggle('dis', !state.hist.length);
     root.querySelectorAll('[data-a="copy"],[data-a="save"],[data-a="preview"]').forEach((b) => b.classList.toggle('dis', !o));
     if (!o) { stat.textContent = state.sel.length ? '…' : 'ничего не выбрано'; code.textContent = ''; warn.hidden = true; return; }
     const roots = getRoots().length;
@@ -975,12 +1049,31 @@
     let ok = false; try { ok = document.execCommand('copy'); } catch { /* */ }
     ta.remove(); return ok;
   }
-  function flash(btn, txt) { const old = btn.textContent; btn.textContent = txt; setTimeout(() => (btn.textContent = old), 1100); }
+  function flash(btn, txt) {
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+    btn.textContent = txt; clearTimeout(btn._t);
+    btn._t = setTimeout(() => (btn.textContent = btn.dataset.label), 1100);
+  }
+  let toastT = 0;
+  function toast(msg, err) {
+    const t = $('.toast', root);
+    t.textContent = msg; t.classList.toggle('err', !!err); t.classList.add('on');
+    clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), err ? 3500 : 1600);
+  }
+  const TAB_NAMES = { all: 'HTML + CSS', html: 'HTML', css: 'CSS' };
 
   async function doCopy() {
-    const ok = await writeClipboard(currentText());
+    const text = currentText();
+    const ok = await writeClipboard(text);
     flash($('[data-a="copy"]', root), ok ? 'Скопировано ✓' : 'Ошибка');
+    toast(ok ? `Скопировано: ${TAB_NAMES[state.tab]} · ${kb(text.length)}` : 'Браузер не дал доступ к буферу обмена', !ok);
   }
+  function setTab(t) {
+    state.tab = t;
+    root.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('on', x.dataset.tab === t));
+    render(); saveUI();
+  }
+  function setHelp(v) { state.help = v; render(); }
   function docHtml() {
     const o = state.out;
     return `<!doctype html>\n<html lang="${document.documentElement.lang || 'ru'}">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>BlockCopy — ${esc(location.hostname)}</title>\n</head>\n<body>\n${o.full}\n</body>\n</html>\n`;
@@ -992,25 +1085,29 @@
     const a = document.createElement('a'); a.href = url; a.download = name; root.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
     flash($('[data-a="save"]', root), 'Сохранено ✓');
+    toast('Файл: ' + name);
   }
   async function doPreview() {
     try {
-      await chrome.storage.local.set({ blockcopy_preview: docHtml() });
+      const o = state.out;
+      await chrome.storage.local.set({
+        blockcopy_preview: docHtml(),
+        blockcopy_preview_parts: { html: o.html, css: o.css, title: location.hostname, url: location.href, at: Date.now() },
+      });
       chrome.runtime.sendMessage({ t: 'preview' });
-    } catch { flash($('[data-a="preview"]', root), 'Ошибка'); }
+      toast('Превью открыто в соседней вкладке');
+    } catch { flash($('[data-a="preview"]', root), 'Ошибка'); toast('Не удалось открыть превью — перезагрузите страницу', true); }
   }
 
   root.addEventListener('click', (e) => {
     const b = e.target.closest('[data-a],[data-tab]');
     if (!b) return;
-    if (b.dataset.tab) {
-      state.tab = b.dataset.tab;
-      root.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('on', x === b));
-      render(); saveUI(); return;
-    }
+    if (b.dataset.tab) { setTab(b.dataset.tab); return; }
     const a = b.dataset.a;
     if (a === 'close') destroy();
     else if (a === 'pause') togglePause();
+    else if (a === 'help') setHelp(!state.help);
+    else if (a === 'undo') undo(false);
     else if (a === 'min') setMin(!state.ui.min);
     else if (a === 'opts') { optBox.hidden = !optBox.hidden; b.classList.toggle('on', !optBox.hidden); }
     else if (a === 'copy') doCopy();
@@ -1021,8 +1118,9 @@
   optBox.addEventListener('change', (e) => {
     const k = e.target.dataset.o; if (!k) return;
     state.opts[k] = e.target.checked;
-    if (k === 'responsive') { model = null; modelP = null; }
     saveUI();
+    if (UI_ONLY_OPTS.has(k)) { render(); return; }
+    if (k === 'responsive') { model = null; modelP = null; }
     if (state.sel.length) schedCompute(0);
   });
 
@@ -1042,7 +1140,14 @@
     e.preventDefault();
     const r = panel.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top;
     hd.setPointerCapture(e.pointerId);
-    const mv = (ev) => place(ev.clientX - ox, ev.clientY - oy);
+    const SNAP = 14;
+    const mv = (ev) => {
+      let x = ev.clientX - ox, y = ev.clientY - oy;
+      const w = panel.offsetWidth, h = panel.offsetHeight;
+      if (x < SNAP) x = 0; else if (innerWidth - (x + w) < SNAP) x = innerWidth - w;
+      if (y < SNAP) y = 0; else if (innerHeight - (y + h) < SNAP) y = innerHeight - h;
+      place(x, y);
+    };
     const up = () => { hd.removeEventListener('pointermove', mv); hd.removeEventListener('pointerup', up); saveUI(); };
     hd.addEventListener('pointermove', mv); hd.addEventListener('pointerup', up);
   });

@@ -41,13 +41,27 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
     chrome.action.setBadgeBackgroundColor({ tabId: sender.tab.id, color: '#4f8cff' });
     chrome.action.setBadgeText({ tabId: sender.tab.id, text: msg.on ? 'ON' : '' });
   }
-  if (msg.t === 'preview') {
-    chrome.tabs.create({
-      url: chrome.runtime.getURL('preview.html'),
-      index: sender.tab ? sender.tab.index + 1 : undefined,
-    });
-  }
+  if (msg.t === 'preview') openPreview(sender.tab);
 });
+
+// Одна вкладка превью на всё: если она уже открыта — переключаемся на неё (она сама обновится
+// по chrome.storage.onChanged), иначе открываем рядом с исходной вкладкой.
+async function openPreview(src) {
+  const url = chrome.runtime.getURL('preview.html');
+  try {
+    const { previewTab } = await chrome.storage.session.get('previewTab');
+    if (previewTab != null) {
+      const t = await chrome.tabs.get(previewTab).catch(() => null);
+      if (t && t.url && t.url.startsWith(url)) {
+        await chrome.tabs.update(t.id, { active: true });
+        await chrome.windows.update(t.windowId, { focused: true });
+        return;
+      }
+    }
+  } catch { /* storage.session недоступен — просто откроем новую */ }
+  const t = await chrome.tabs.create({ url, index: src ? src.index + 1 : undefined, openerTabId: src ? src.id : undefined });
+  try { await chrome.storage.session.set({ previewTab: t.id }); } catch { /* */ }
+}
 
 chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (info.status === 'loading') chrome.action.setBadgeText({ tabId, text: '' });
