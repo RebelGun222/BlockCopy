@@ -10,11 +10,11 @@
   const WRAP_CLASS = 'bc-wrap';
   const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE', 'BASE']);
   const URL_ATTRS = new Set(['src', 'href', 'poster', 'action', 'xlink:href', 'data-src', 'data-bg', 'background']);
-  const INHERITED = ['color', 'font-family', 'font-size', 'font-weight', 'font-style', 'line-height', 'letter-spacing',
+  const INHERITED = ['color-scheme', 'color', 'font-family', 'font-size', 'font-weight', 'font-style', 'line-height', 'letter-spacing',
     'word-spacing', 'text-align', 'text-transform', 'text-indent', 'white-space', 'direction',
     '-webkit-font-smoothing', 'text-rendering', 'font-feature-settings'];
   const BORING = new Set(['normal', 'start', 'none', 'auto', '0px', 'ltr', 'visible']);
-  const DEFAULT_OPTS = { states: true, pseudo: true, responsive: true, inherit: true, ancestors: true, assets: true, minify: false, wrap: false, scripts: false, jsLinks: false };
+  const DEFAULT_OPTS = { states: true, pseudo: true, responsive: true, inherit: true, ancestors: true, assets: true, minify: false, wrap: false, scripts: false, jsLinks: false, page: true };
   const UI_ONLY_OPTS = new Set(['wrap']); // не требуют пересчёта
   const PSEUDO_EL_RE = /::([\w-]+)(?:\([^)]*\))?|:(before|after|first-line|first-letter)(?![\w-])/gi;
   const DYN_RE = /:(?:hover|active|focus-visible|focus-within|focus|visited|target|any-link|link)(?![\w-])/gi;
@@ -193,7 +193,13 @@
 
   function absUrl(u, base) { try { return new URL(u, base).href; } catch { return u; } }
   function absCss(text, base) {
-    if (!text || !text.includes('url(')) return text;
+    if (!text) return text;
+    if (text.includes('image-set(')) {
+      // image-set("a.png" 1x, "a@2x.png" 2x) — адреса могут быть строками без url()
+      text = text.replace(/((?:-webkit-)?image-set\()([^()]*(?:\([^()]*\)[^()]*)*)\)/g, (m, head, args) =>
+        head + args.replace(/(^|,)(\s*)(['"])([^'"]+)\3/g, (x, c, sp, q, u) => (/^(data:|#|https?:|blob:)/i.test(u) ? x : `${c}${sp}"${absUrl(u, base)}"`)) + ')');
+    }
+    if (!text.includes('url(')) return text;
     return text.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g, (m, q, u) =>
       /^(data:|#|https?:|blob:)/i.test(u) ? m : `url("${absUrl(u, base)}")`);
   }
@@ -246,7 +252,7 @@
   }
 
   async function buildModel(list, sig) {
-    const m = { sig, entries: [], fonts: [], keyframes: new Map(), failed: 0 };
+    const m = { sig, entries: [], fonts: [], keyframes: new Map(), varBase: new Map(), failed: 0 };
     const responsive = state.opts.responsive;
     let ord = 0;
 
@@ -263,7 +269,11 @@
       const parts = splitTop(r.selectorText || '', ',').map(parsePart).filter(Boolean);
       if (!parts.length) return;
       const st = r.style, decls = [];
-      for (let i = 0; i < st.length; i++) { const p = st[i]; decls.push([p, st.getPropertyValue(p), st.getPropertyPriority(p) === 'important']); }
+      for (let i = 0; i < st.length; i++) {
+        const p = st[i], v = st.getPropertyValue(p);
+        decls.push([p, v, st.getPropertyPriority(p) === 'important']);
+        if (p.startsWith('--') && v.includes('url(')) m.varBase.set(p, ctx.base); // относительный url() в переменной — от файла CSS
+      }
       const nested = !!(r.cssRules && r.cssRules.length);
       if (!decls.length && !nested) return;
       m.entries.push({ parts, decls, nested, rule: r, order: ++ord, ctx });
@@ -449,7 +459,61 @@
       const c = cleanClone(r);
       parent ? parent.appendChild(c) : top.push(c);
     }
+    buildHtml.shells = shells;
     return top.map((n) => n.outerHTML).join('\n');
+  }
+
+  // getComputedStyle отдаёт line-height в px даже для множителя (1.5 → 24px). Множитель наследуется
+  // как множитель, px — как px, поэтому проверяем пробным элементом с другим размером шрифта.
+  function lineHeightOf(parent, px) {
+    const probe = document.createElement('bc-probe');
+    probe.style.cssText = 'all:initial;display:block;position:absolute;visibility:hidden;font-size:100px;line-height:inherit';
+    try {
+      parent.appendChild(probe);
+      const pv = parseFloat(getComputedStyle(probe).lineHeight), fs = parseFloat(getComputedStyle(parent).fontSize);
+      if (pv && fs && Math.abs(pv - parseFloat(px)) > 0.5) return String(+(pv / 100).toFixed(3)); // масштабируется → множитель
+      return px;
+    } catch { return px; } finally { probe.remove(); }
+  }
+
+  // атрибуты html/body, от которых зависят селекторы (тема, язык, data-*)
+  function pageAttrs() {
+    const pick = (el, withStyle) => (el ? [...el.attributes]
+      .filter((a) => /^(class|id|dir|lang)$|^data-/.test(a.name) || (withStyle && a.name === 'style' && a.value.includes('--')))
+      .filter((a) => a.value !== '' || a.name.startsWith('data-'))
+      .map((a) => `${a.name}="${a.value.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`).join(' ') : '');
+    return { html: pick(document.documentElement, true), body: pick(document.body, false) };
+  }
+
+  // для превью/файла: ширина, которую блок занимал на странице, и фон ближайшего предка
+  function frameOf(roots, page) {
+    let l = Infinity, r = -Infinity;
+    for (const x of roots) { const b = rectOf(x); if (b.width) { l = Math.min(l, b.left); r = Math.max(r, b.right); } }
+    const w = r > l ? Math.round(r - l) : 0;
+    let bg = '';
+    for (let a = roots[0].parentElement; a; a = a.parentElement) {
+      if (page && (a === document.body || a === document.documentElement)) break; // их фон придёт правилами
+      const cs = getComputedStyle(a), c = cs.backgroundColor;
+      if (c && !/^(transparent|rgba\(0, 0, 0, 0\))$/.test(c)) { bg = c; break; }
+    }
+    // раскладка родителя (grid/flex): в превью блок стоит в такой же сетке — растяжение, колонки, отступы
+    let layout = '';
+    const par = roots[0].parentElement;
+    const shelled = buildHtml.shells && buildHtml.shells.has(par);
+    if (par && par !== document.body && !shelled && roots.every((x) => x.parentElement === par)) {
+      const cs = getComputedStyle(par), d = cs.display;
+      const h = +Math.max(...roots.map((x) => rectOf(x).height)).toFixed(2);
+      const gap = `column-gap:${cs.columnGap};row-gap:${cs.rowGap};`;
+      if (/grid/.test(d)) {
+        const tracks = cs.gridTemplateColumns.split(/\s+/).filter((x) => /px$/.test(x)).length || 1;
+        const n = Math.max(1, Math.min(tracks, roots.length));
+        layout = `display:grid;grid-template-columns:repeat(${n},minmax(0,1fr));grid-auto-rows:minmax(${h}px,auto);${gap}align-items:${cs.alignItems};justify-items:${cs.justifyItems};`;
+      } else if (/flex/.test(d)) {
+        const row = !/column/.test(cs.flexDirection);
+        layout = `display:flex;flex-direction:${cs.flexDirection};flex-wrap:${cs.flexWrap};${gap}align-items:${cs.alignItems};justify-content:${cs.justifyContent};${row ? `min-height:${h}px;` : ''}`;
+      }
+    }
+    return { w, bg, layout };
   }
 
   async function compute() {
@@ -468,6 +532,14 @@
         for (const c of el.classList) R.cls.add(c);
       }
     }
+    const nBlock = els.length;
+    // html и body участвуют в каскаде как «контекст страницы»: rem, фон, box-sizing, :root-переменные
+    const ctxEls = o.page ? [document.documentElement, document.body].filter((x) => x && !idx.has(x)) : [];
+    for (const el of ctxEls) {
+      idx.set(el, els.length); els.push(el);
+      R.tags.add(el.localName); if (el.id) R.ids.add(el.id);
+      for (const c of el.classList) R.cls.add(c);
+    }
     const S = contextTokens(roots, R);
 
     // кандидаты каскада: ключ = элемент|псевдоэлемент|свойство
@@ -482,6 +554,7 @@
         if (p.pseudo && !o.pseudo) continue;
         if (p.req && !reqOk(p.req, R, S)) continue;
         const found = matchIn(roots, p.test);
+        for (const ce of ctxEls) { try { if (ce.matches(p.test)) found.push(ce); } catch { /* */ } }
         if (!found.length) continue;
         if (p.dyn || e.nested) { addTo(dySel, e, p.text); continue; } // состояния — целиком
         addTo(stSel, e, p.text);
@@ -532,7 +605,11 @@
     const wrap = [];
     if (o.inherit && roots[0].parentElement) {
       const cs = getComputedStyle(roots[0].parentElement);
-      for (const p of INHERITED) { const v = cs.getPropertyValue(p).trim(); if (v && !BORING.has(v)) wrap.push(`${p}: ${v}`); }
+      for (const p of INHERITED) {
+        let v = cs.getPropertyValue(p).trim();
+        if (p === 'line-height' && v && v !== 'normal') v = lineHeightOf(roots[0].parentElement, v);
+        if (v && !BORING.has(v)) wrap.push(`${p}: ${v}`);
+      }
     }
 
     // шрифты и анимации, которые реально используются
@@ -549,7 +626,8 @@
     const allText = rulesCss + body + fonts.join('') + kfs.join('');
     const rootCs = getComputedStyle(roots[0]);
     for (const n of new Set([...allText.matchAll(/var\(\s*(--[\w-]+)/g)].map((x) => x[1]))) {
-      const v = rootCs.getPropertyValue(n).trim();
+      let v = rootCs.getPropertyValue(n).trim();
+      if (v && v.includes('url(')) v = absCss(v, m.varBase.get(n) || document.baseURI);
       if (v) wrap.push(`${n}: ${v}`);
     }
 
@@ -561,18 +639,19 @@
     const css = parts.join(o.minify ? '' : '\n\n');
 
     const stamp = new Date().toLocaleString('ru-RU');
-    const comment = `<!-- BlockCopy · ${location.href.replace(/--/g, '%2D%2D')} · ${stamp} -->`;
+    const pa = pageAttrs(), need = [pa.html && `<html ${pa.html}>`, pa.body && `<body ${pa.body}>`].filter(Boolean).join(' ');
+    const comment = `<!-- BlockCopy · ${location.href.replace(/--/g, '%2D%2D')} · ${stamp}${need ? ' · блок рассчитан на ' + need.replace(/--/g, '%2D%2D') : ''} -->`;
     const html = comment + '\n' + (wrap.length ? `<div class="${WRAP_CLASS}">\n${body}\n</div>` : body);
     // JS: считается, если он нужен в результате или открыта вкладка JS
     let js = '', jsRel = null, jsPicked = [];
     if (o.scripts || state.tab === 'js') {
       const jm = await ensureScripts();
-      jsRel = relatedScripts(jm, els, roots, body);
+      jsRel = relatedScripts(jm, els.slice(0, nBlock), roots, body);
       jsPicked = jm.list.filter((x) => (state.jsPick.has(x.key) ? state.jsPick.get(x.key) : jsRel.has(x)));
       js = buildJs(jm, jsPicked, o.jsLinks);
     }
     const full = `${html}\n<style>\n${css}\n</style>` + (o.scripts && js ? '\n' + js : '');
-    return { html, css, js, jsRel, jsPicked, full, nEls: els.length, nRules: items.length + fonts.length + kfs.length, failed: m.failed };
+    return { html, css, js, jsRel, jsPicked, full, frame: frameOf(roots, o.page), pageCtx: pageAttrs(), nEls: nBlock, nRules: items.length + fonts.length + kfs.length, failed: m.failed };
   }
 
   // ───────────────────────── скрипты: поиск JS, связанного с блоком ─────────────────────────
@@ -883,6 +962,7 @@
     ['inherit', 'Наследуемое от родителя', 'Перенести на обёртку шрифт, цвет, межстрочный интервал родителя'],
     ['ancestors', 'Родители для селекторов', 'Добавлять пустые оболочки предков, если правило вида .page .card их требует'],
     ['assets', '@font-face, @keyframes', 'Подтягивать используемые шрифты и анимации'],
+    ['page', 'Стили html/body страницы', 'Правила для html, body и :root: размер rem, фон страницы, box-sizing, переменные, тема. Выключите, если вставляете блок в свой сайт'],
     ['minify', 'Сжатый CSS', 'Без отступов и переносов — меньше размер'],
     ['wrap', 'Перенос строк', 'Переносить длинные строки в окне кода (на результат не влияет)'],
     ['scripts', 'JS блока в результат', 'Добавлять связанные скрипты (вкладка JS) во «Всё», «Сохранить» и «Превью»; inline-обработчики onclick и т.п. сохраняются'],
@@ -1417,7 +1497,14 @@
   function setHelp(v) { state.help = v; render(); }
   function docHtml() {
     const o = state.out;
-    return `<!doctype html>\n<html lang="${document.documentElement.lang || 'ru'}">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>BlockCopy — ${esc(location.hostname)}</title>\n</head>\n<body>\n${o.full}\n</body>\n</html>\n`;
+    const pa = state.opts.page ? o.pageCtx : { html: '', body: '' };
+    const htmlAttrs = /\blang=/.test(pa.html) ? pa.html : `lang="${document.documentElement.lang || 'ru'}" ${pa.html}`;
+    const f = o.frame || {};
+    // рамка: блок той же ширины, что на странице, по центру, с фоном ближайшего предка и местом для теней
+    const frameCss = `box-sizing:content-box;${f.w ? `max-width:${f.w}px;` : ''}margin:0 auto;padding:32px 24px;${f.bg ? `background:${f.bg};` : ''}${f.layout || ''}`;
+    // обёртка не должна ломать сетку: её наследуемые стили и переменные работают и при display:contents
+    const frameStyle = f.layout ? '<style>.bc-frame>.bc-wrap{display:contents}</style>\n' : '';
+    return `<!doctype html>\n<html ${htmlAttrs.trim()}>\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>BlockCopy — ${esc(location.hostname)}</title>\n</head>\n<body${pa.body ? ' ' + pa.body : ''}>\n${frameStyle}<div class="bc-frame" style="${frameCss}">\n${o.full}\n</div>\n</body>\n</html>\n`;
   }
   function doSave() {
     const d = new Date(), pad = (n) => String(n).padStart(2, '0');
@@ -1531,7 +1618,7 @@
     try { chrome.runtime.sendMessage({ t: 'badge', on: false }); } catch { /* */ }
   }
 
-  window.__blockCopy = { destroy, state, compute };
+  window.__blockCopy = { destroy, state, compute, docHtml: () => docHtml() };
   state.scope = rootScope();
   setCursor(true);
   applyUI();
