@@ -14,15 +14,16 @@
     'word-spacing', 'text-align', 'text-transform', 'text-indent', 'white-space', 'direction',
     '-webkit-font-smoothing', 'text-rendering', 'font-feature-settings'];
   const BORING = new Set(['normal', 'start', 'none', 'auto', '0px', 'ltr', 'visible']);
-  const DEFAULT_OPTS = { states: true, pseudo: true, responsive: true, inherit: true, ancestors: true, assets: true, minify: false };
+  const DEFAULT_OPTS = { states: true, pseudo: true, responsive: true, inherit: true, ancestors: true, assets: true, minify: false, wrap: false, scripts: false, jsLinks: false };
+  const UI_ONLY_OPTS = new Set(['wrap']); // не требуют пересчёта
   const PSEUDO_EL_RE = /::([\w-]+)(?:\([^)]*\))?|:(before|after|first-line|first-letter)(?![\w-])/gi;
   const DYN_RE = /:(?:hover|active|focus-visible|focus-within|focus|visited|target|any-link|link)(?![\w-])/gi;
   const FRAG = document.createDocumentFragment();
   const has = (n) => typeof window[n] !== 'undefined';
 
   const state = {
-    paused: false, sel: [], anchor: null, hover: null, scope: null, drag: null, swallow: false,
-    tab: 'all', out: null, opts: { ...DEFAULT_OPTS },
+    paused: false, sel: [], anchor: null, hover: null, scope: null, rootScope: null, drag: null, swallow: false,
+    tab: 'all', out: null, opts: { ...DEFAULT_OPTS }, hist: [], fut: [], help: false, jsPick: new Map(), jsq: '', jsBusy: false,
     ui: { x: null, y: 16, w: 460, h: 420, min: false },
   };
 
@@ -53,7 +54,8 @@
     }
     return el;
   }
-  const rootScope = () => collapse(document.body);
+  // корневой уровень кэшируется в state.rootScope, чтобы draw() не пересчитывал его каждый кадр
+  const rootScope = () => (state.rootScope = collapse(document.body));
 
   // Элемент текущего уровня под курсором
   function targetAt(x, y, deep) {
@@ -80,9 +82,11 @@
 
   const docOrder = (a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
 
+  // O(n log n): после сортировки вложенный элемент идёт сразу за своим предком
   function getRoots() {
-    const s = state.sel.filter((e) => e.isConnected);
-    return s.filter((e) => !s.some((o) => o !== e && o.contains(e))).sort(docOrder);
+    const s = state.sel.filter((e) => e.isConnected).sort(docOrder), out = [];
+    for (const e of s) { const last = out[out.length - 1]; if (!last || !last.contains(e)) out.push(e); }
+    return out;
   }
 
   // ───────────────────────── строки CSS ─────────────────────────
@@ -148,18 +152,36 @@
       else if (ch === ')' || ch === ']') depth--;
       else if (!depth && (ch === ' ' || ch === '>' || ch === '+' || ch === '~')) cut = i + 1;
     }
-    let c = sel.slice(cut), prev;
-    do { prev = c; c = c.replace(/\([^()]*\)/g, ''); } while (c !== prev);
-    c = c.replace(/\[[^\]]*\]/g, '');
+    const strip = (x) => { let prev; do { prev = x; x = x.replace(/\([^()]*\)/g, ''); } while (x !== prev); return x.replace(/\[[^\]]*\]/g, ''); };
+    const c = strip(sel.slice(cut));
     const cls = [...c.matchAll(/\.([\w-]+)/g)].map((m) => m[1]);
     const id = (c.match(/#([\w-]+)/) || [])[1] || null;
     const tag = (c.match(/^([a-zA-Z][\w-]*)/) || [])[1];
-    if (!cls.length && !id && !tag) return null;
-    return { cls, id, tag: tag ? tag.toLowerCase() : null };
+    // левая часть: каждый токен должен найтись у предков/соседей области (см. contextTokens)
+    const anc = [];
+    const left = cut ? strip(sel.slice(0, cut)) : '';
+    if (left && !left.includes('|')) {
+      for (const comp of left.split(/[\s>+~]+/)) {
+        if (!comp) continue;
+        const t = comp.match(/^([a-zA-Z][\w-]*)/);
+        if (t) anc.push(t[1].toLowerCase());
+        for (const x of comp.matchAll(/([.#])([\w-]+)/g)) anc.push(x[1] + x[2]);
+      }
+    }
+    if (!cls.length && !id && !tag && !anc.length) return null;
+    return { cls, id, tag: tag ? tag.toLowerCase() : null, anc };
   }
-  const reqOk = (q, R) => (!q.tag || R.tags.has(q.tag)) && (!q.id || R.ids.has(q.id)) && q.cls.every((c) => R.cls.has(c));
+  const reqOk = (q, R, S) => (!q.tag || R.tags.has(q.tag)) && (!q.id || R.ids.has(q.id)) && q.cls.every((c) => R.cls.has(c))
+    && q.anc.every((t) => S.has(t));
 
+  // Разбор селектора кэшируется: одни и те же селекторы повторяются в разных @media и при пересборке модели
+  const partCache = new Map();
   function parsePart(text) {
+    let p = partCache.get(text);
+    if (p === undefined) { p = parsePartRaw(text); if (partCache.size > 50000) partCache.clear(); partCache.set(text, p); }
+    return p;
+  }
+  function parsePartRaw(text) {
     let pseudo = '';
     let t = text.replace(PSEUDO_EL_RE, (m, a, b) => { pseudo = pseudo || (a || b).toLowerCase(); return ''; });
     let dyn = false;
@@ -335,6 +357,24 @@
     return out;
   }
 
+  // Токены (.класс, #id, тег), которые могут встретиться в левой части селектора:
+  // элементы области, их предки и соседи предков/корней (для + и ~)
+  function contextTokens(roots, R) {
+    const S = new Set();
+    for (const c of R.cls) S.add('.' + c);
+    for (const i of R.ids) S.add('#' + i);
+    for (const t of R.tags) S.add(t);
+    const addEl = (el) => { S.add(el.localName.toLowerCase()); if (el.id) S.add('#' + el.id); for (const c of el.classList) S.add('.' + c); };
+    const seen = new Set();
+    for (const r of roots) {
+      for (let a = r; a && !seen.has(a); a = a.parentElement) {
+        seen.add(a); addEl(a);
+        for (let s = a.previousElementSibling; s; s = s.previousElementSibling) addEl(s);
+      }
+    }
+    return S;
+  }
+
   function cssOut(items, min) {
     const out = [], stack = [];
     const ind = (n) => (min ? '' : '  '.repeat(n));
@@ -357,9 +397,9 @@
   function cleanNode(n, o) {
     for (const at of [...n.attributes]) {
       const nm = at.name.toLowerCase(), v = at.value;
-      if (nm.startsWith('on')) n.removeAttribute(at.name);
+      if (nm.startsWith('on')) { if (!state.opts.scripts) n.removeAttribute(at.name); }
       else if (URL_ATTRS.has(nm) && v) {
-        if (/^javascript:/i.test(v)) n.setAttribute(at.name, '#');
+        if (/^javascript:/i.test(v)) { if (!state.opts.scripts) n.setAttribute(at.name, '#'); }
         else if (!/^(data:|#|mailto:|tel:|blob:)/i.test(v)) n.setAttribute(at.name, absUrl(v, document.baseURI));
       }
       else if ((nm === 'srcset' || nm === 'data-srcset' || nm === 'imagesrcset') && v) n.setAttribute(at.name, absSrcset(v));
@@ -422,13 +462,13 @@
     const els = [], idx = new Map(), R = { cls: new Set(), ids: new Set(), tags: new Set() };
     for (const r of roots) {
       for (const el of [r, ...r.querySelectorAll('*')]) {
-        if (idx.has(el)) continue;
         idx.set(el, els.length); els.push(el);
         R.tags.add(el.localName.toLowerCase());
         if (el.id) R.ids.add(el.id);
         for (const c of el.classList) R.cls.add(c);
       }
     }
+    const S = contextTokens(roots, R);
 
     // кандидаты каскада: ключ = элемент|псевдоэлемент|свойство
     const cand = new Map(), stSel = new Map(), dySel = new Map(), kept = new Map();
@@ -440,7 +480,7 @@
       for (const p of e.parts) {
         if (p.dyn && !o.states) continue;
         if (p.pseudo && !o.pseudo) continue;
-        if (p.req && !reqOk(p.req, R)) continue;
+        if (p.req && !reqOk(p.req, R, S)) continue;
         const found = matchIn(roots, p.test);
         if (!found.length) continue;
         if (p.dyn || e.nested) { addTo(dySel, e, p.text); continue; } // состояния — целиком
@@ -523,8 +563,220 @@
     const stamp = new Date().toLocaleString('ru-RU');
     const comment = `<!-- BlockCopy · ${location.href.replace(/--/g, '%2D%2D')} · ${stamp} -->`;
     const html = comment + '\n' + (wrap.length ? `<div class="${WRAP_CLASS}">\n${body}\n</div>` : body);
-    const full = `${html}\n<style>\n${css}\n</style>`;
-    return { html, css, full, nEls: els.length, nRules: items.length + fonts.length + kfs.length, failed: m.failed };
+    // JS: считается, если он нужен в результате или открыта вкладка JS
+    let js = '', jsRel = null, jsPicked = [];
+    if (o.scripts || state.tab === 'js') {
+      const jm = await ensureScripts();
+      jsRel = relatedScripts(jm, els, roots, body);
+      jsPicked = jm.list.filter((x) => (state.jsPick.has(x.key) ? state.jsPick.get(x.key) : jsRel.has(x)));
+      js = buildJs(jm, jsPicked, o.jsLinks);
+    }
+    const full = `${html}\n<style>\n${css}\n</style>` + (o.scripts && js ? '\n' + js : '');
+    return { html, css, js, jsRel, jsPicked, full, nEls: els.length, nRules: items.length + fonts.length + kfs.length, failed: m.failed };
+  }
+
+  // ───────────────────────── скрипты: поиск JS, связанного с блоком ─────────────────────────
+  // Какой JS «влияет» на блок, точно определить нельзя (обработчики, навешанные через addEventListener,
+  // не видны расширению). Поэтому эвристика: строковые литералы каждого скрипта разбираются на
+  // .классы, #id, data-атрибуты и теги и сравниваются с тем, что есть в выбранных элементах.
+  const JS_TYPE_RE = /^(?:(?:text|application)\/(?:x-)?(?:java|ecma)script|module)?$/i;
+  const JS_EMBED_MAX = 1024 * 1024;       // больше — оставляем внешней ссылкой
+  const JS_FETCH_MAX = 6 * 1024 * 1024;   // больше — даже не анализируем
+  const GENERIC_CLS = new Set(('active open opened show shown hide hidden visible is-active is-open selected current disabled ' +
+    'container wrapper wrap inner row col item items list title text btn button icon link image img content header footer ' +
+    'main section block left right top bottom small large big first last clearfix fade in out on off').split(' '));
+  const LIBS = [
+    { name: 'jQuery', is: /jquery/i, head: /jQuery (?:JavaScript Library )?v\d/, uses: /\bjQuery\b|\$\(\s*['"`]|\$\.(?:ajax|fn|each|extend|get|post)\b/ },
+    { name: 'Swiper', is: /swiper/i, head: /Swiper \d/, uses: /new\s+Swiper\b|\bswiper(?:-container|-wrapper|-slide)\b/ },
+    { name: 'Slick', is: /slick/i, head: /slick/i, uses: /\.slick\s*\(/ },
+    { name: 'Owl Carousel', is: /owl\.carousel/i, head: /Owl Carousel/i, uses: /owlCarousel\s*\(/ },
+    { name: 'Splide', is: /splide/i, head: /Splide/, uses: /new\s+Splide\b/ },
+    { name: 'GSAP', is: /gsap|tweenmax/i, head: /GSAP|GreenSock/, uses: /\bgsap\.|\bScrollTrigger\b|\bTweenMax\b/ },
+    { name: 'Bootstrap', is: /bootstrap/i, head: /Bootstrap v\d/, uses: /\bbootstrap\.|data-bs-|data-toggle=/ },
+    { name: 'Fancybox', is: /fancybox/i, head: /fancybox/i, uses: /\bFancybox\b|\.fancybox\s*\(|data-fancybox/ },
+    { name: 'AOS', is: /(?:^|[/._-])aos(?:[._-]|$)/i, head: /\bAOS\b/, uses: /\bAOS\.init\b|data-aos/ },
+    { name: 'Alpine.js', is: /alpine/i, head: /Alpine/, uses: /\bx-data\b|\bAlpine\./ },
+    { name: 'Lottie', is: /lottie/i, head: /lottie/i, uses: /\blottie\.|<lottie-player/ },
+  ];
+
+  let jsModel = null, jsModelP = null;
+
+  function jsSig() {
+    let s = '';
+    for (const el of document.scripts) s += (el.src || el.text.length) + '|';
+    return document.scripts.length + ':' + s.length + ':' + s.slice(-200);
+  }
+
+  function ensureScripts() {
+    const sig = jsSig();
+    if (jsModel && jsModel.sig === sig) return Promise.resolve(jsModel);
+    if (jsModelP && jsModelP.sig === sig) return jsModelP.p;
+    const p = buildScripts(sig).then((m) => { jsModel = m; return m; });
+    jsModelP = { sig, p };
+    return p;
+  }
+
+  async function buildScripts(sig) {
+    const list = [], importmaps = [];
+    let n = 0;
+    for (const el of document.scripts) {
+      const type = (el.getAttribute('type') || '').trim();
+      if (/^importmap$/i.test(type)) { importmaps.push(el.textContent); continue; }
+      if (!JS_TYPE_RE.test(type)) continue;
+      const url = el.src ? absUrl(el.getAttribute('src'), document.baseURI) : null;
+      if (!url) n++; // нумеруем только inline-скрипты
+      list.push({
+        key: url ? 'u:' + url : 'i:' + n, el, url, n, module: /^module$/i.test(type),
+        name: url ? fileName(url) : `inline #${n}`,
+        where: url ? hostOf(url) : (el.closest('head') ? '<head>' : '<body>'),
+        text: url ? '' : el.textContent, loaded: !url, tok: null,
+      });
+    }
+    await Promise.all(list.filter((s) => s.url).map(async (s) => {
+      const t = await bgFetch(s.url);
+      s.loaded = !!t;
+      s.text = t.length > JS_FETCH_MAX ? '' : t;
+      s.huge = t.length > JS_FETCH_MAX;
+      s.size = t.length;
+    }));
+    for (const s of list) {
+      if (s.size == null) s.size = s.text.length;
+      s.tok = scanJs(s.text);
+      s.lib = LIBS.find((l) => (s.url && l.is.test(fileName(s.url))) || l.head.test(s.text.slice(0, 400))) || null;
+    }
+    return { sig, list, importmaps };
+  }
+
+  function fileName(u) {
+    try { const x = new URL(u); return decodeURIComponent(x.pathname.split('/').filter(Boolean).pop() || x.hostname); } catch { return u; }
+  }
+  function hostOf(u) { try { const h = new URL(u).hostname; return h === location.hostname ? 'этот сайт' : h; } catch { return ''; } }
+
+  // Строковые литералы → токены. Регулярка с ограничением длины устойчива к «сбоям» на регэксп-литералах.
+  const STR_RE = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:[^"\\\n]|\\.){0,3000}"|'(?:[^'\\\n]|\\.){0,3000}'|`(?:[^`\\]|\\[\s\S]){0,8000}`/g;
+  function scanJs(code) {
+    const T = { cls: new Set(), ids: new Set(), words: new Set(), data: new Set(), tags: new Set() };
+    if (!code) return T;
+    STR_RE.lastIndex = 0;
+    let m;
+    while ((m = STR_RE.exec(code))) {
+      const q = m[0][0];
+      if (q === '/') continue;
+      const s = m[0].slice(1, -1);
+      if (!s || s.length > 3000) continue;
+      if (s.length < 200 && /^[\w\s-]+$/.test(s)) for (const w of s.split(/\s+/)) if (w) T.words.add(w);
+      if (/[.#]/.test(s)) for (const x of s.matchAll(/([.#])(-?[A-Za-z_][\w-]*)/g)) (x[1] === '.' ? T.cls : T.ids).add(x[2]);
+      if (s.includes('data-')) for (const x of s.matchAll(/data-([\w-]+)/g)) T.data.add(x[1].toLowerCase());
+      if (s.includes('-')) for (const x of s.matchAll(/(?:^|[\s>+~,(<])([a-z][a-z0-9]*-[\w-]*)/g)) T.tags.add(x[1]);
+    }
+    for (const x of code.matchAll(/\.dataset\.([A-Za-z_$][\w$]*)/g)) T.data.add(x[1].replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()));
+    return T;
+  }
+
+  // Токены выбранных элементов
+  function blockTokens(els) {
+    const B = { ids: new Set(), cls: new Set(), data: new Set(), tags: new Set() };
+    for (const el of els) {
+      if (el.id) B.ids.add(el.id);
+      for (const c of el.classList) B.cls.add(c);
+      for (const a of el.attributes) if (a.name.startsWith('data-')) B.data.add(a.name.slice(5));
+      if (el.localName.includes('-')) B.tags.add(el.localName);
+    }
+    return B;
+  }
+
+  function scoreScript(s, B, roots, freq) {
+    const T = s.tok, why = [];
+    let score = 0;
+    const hit = (w, label) => { score += w; why.push([w, label]); };
+    if (roots.some((r) => r.contains(s.el))) hit(100, 'внутри блока');
+    for (const id of B.ids) {
+      if (T.ids.has(id)) hit(6, '#' + id);
+      else if (id.length >= 4 && T.words.has(id)) hit(3, '#' + id);
+    }
+    for (const c of B.cls) {
+      if (GENERIC_CLS.has(c) || c.length < 3) continue;
+      const f = freq(c), w = f > 50 ? 0.5 : f > 10 ? 1 : 2;
+      if (T.cls.has(c)) hit(3 * w, '.' + c);
+      else if (T.words.has(c)) hit(w, '.' + c);
+    }
+    for (const d of B.data) if (T.data.has(d)) hit(3, 'data-' + d);
+    for (const t of B.tags) if (T.tags.has(t) || T.words.has(t)) hit(4, '<' + t + '>');
+    why.sort((a, b) => b[0] - a[0]);
+    return { score, why: why.map((x) => x[1]) };
+  }
+
+  // Связанные скрипты + библиотеки, от которых они зависят
+  function relatedScripts(jm, els, roots, bodyHtml) {
+    const B = blockTokens(els);
+    const fc = new Map();
+    const freq = (c) => { let v = fc.get(c); if (v == null) { v = document.getElementsByClassName(c).length; fc.set(c, v); } return v; };
+    const res = new Map();
+    for (const s of jm.list) {
+      const r = scoreScript(s, B, roots, freq);
+      if (r.score >= 3) res.set(s, { auto: true, score: r.score, why: r.why });
+    }
+    const hay = [...res.keys()].map((s) => s.text).join('\n') + '\n' + bodyHtml;
+    for (const s of jm.list) {
+      if (!s.lib || res.has(s)) continue;
+      if (s.lib.uses.test(hay)) res.set(s, { auto: true, score: 2, why: ['библиотека ' + s.lib.name + ' — нужна связанным скриптам'] });
+    }
+    return res;
+  }
+
+  function relImports(code, base) {
+    return code.replace(/(\bimport\s*(?:[\w$*{},\s]+from\s*)?|\bexport\s*[\w$*{},\s]+from\s*|\bimport\s*\(\s*)(['"])(\.{1,2}\/[^'"]+|\/[^/'"][^'"]*)\2/g,
+      (m, pre, q, u) => pre + q + absUrl(u, base) + q);
+  }
+
+  function scriptTag(s, linkOnly) {
+    const type = s.module ? ' type="module"' : '';
+    if (s.url && (linkOnly || !s.loaded || s.huge || s.size > JS_EMBED_MAX)) {
+      const why = !s.loaded ? 'не удалось скачать' : s.huge || s.size > JS_EMBED_MAX ? `файл ${kb(s.size)} — оставлен ссылкой` : '';
+      return `<script${type} src="${s.url}"></script>${why ? ` <!-- ${why} -->` : ''}`;
+    }
+    let code = s.text;
+    if (s.module) code = relImports(code, s.url || document.baseURI);
+    code = code.replace(/<\/(script)/gi, '<\\/$1');
+    const head = s.url ? `/* ${s.url} */` : `/* ${s.name} со страницы */`;
+    return `<script${type}>\n${head}\n${code}\n</script>`;
+  }
+
+  function buildJs(jm, picked, linkOnly) {
+    const out = [];
+    if (!picked.length) return '';
+    out.push(`<!-- BlockCopy · JS (${picked.length}) — подобран по совпадению селекторов, проверьте вручную -->`);
+    if (picked.some((s) => s.module) && jm.importmaps.length) out.push(...jm.importmaps.map((t) => `<script type="importmap">\n${t}\n</script>`));
+    for (const s of picked) out.push(scriptTag(s, linkOnly));
+    return out.join('\n');
+  }
+
+  // Поиск по всем скриптам страницы
+  function searchScripts(jm, q) {
+    const ql = q.toLowerCase(), res = [];
+    for (const s of jm.list) {
+      const inName = (s.url || s.name).toLowerCase().includes(ql);
+      const t = s.text, tl = t.toLowerCase();
+      const hits = [];
+      let count = 0;
+      for (let i = tl.indexOf(ql); i >= 0 && count < 999; i = tl.indexOf(ql, i + ql.length)) {
+        count++;
+        if (hits.length < 5) hits.push(i);
+      }
+      if (!count && !inName) continue;
+      res.push({ s, count, inName, hits: hits.map((i) => snippetAt(t, i, ql.length)) });
+    }
+    res.sort((a, b) => b.inName - a.inName || b.count - a.count);
+    return res;
+  }
+  function snippetAt(t, i, len) {
+    let line = 1;
+    for (let j = t.indexOf('\n'); j >= 0 && j < i; j = t.indexOf('\n', j + 1)) line++;
+    const ls = t.lastIndexOf('\n', i - 1) + 1;
+    const col = i - ls + 1;
+    const from = Math.max(ls, i - 60), to = Math.min(t.length, i + len + 60);
+    let le = t.indexOf('\n', i); if (le < 0) le = t.length;
+    return { line, col, pre: (from > ls ? '…' : '') + t.slice(from, i), mid: t.slice(i, i + len), post: t.slice(i + len, Math.min(to, le)) + (to < le ? '…' : '') };
   }
 
   // ───────────────────────── интерфейс ─────────────────────────
@@ -533,6 +785,8 @@
     play: '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.5v9a.5.5 0 0 0 .77.42l7-4.5a.5.5 0 0 0 0-.84l-7-4.5A.5.5 0 0 0 5 3.5z"/></svg>',
     gear: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M14.2 8h-1.6M3.4 8H1.8M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1M12.4 12.4l-1.1-1.1M4.7 4.7 3.6 3.6"/></svg>',
     min: '<svg viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.6"><path d="M4 8h8"/></svg>',
+    undo: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 4 2.5 7l3 3"/><path d="M2.5 7h7a4 4 0 0 1 0 8H7"/></svg>',
+    help: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6.2"/><path d="M6.3 6.2a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.6-.7 1.1v.4"/><circle cx="8" cy="11.6" r=".5" fill="currentColor"/></svg>',
     close: '<svg viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.6"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>',
   };
 
@@ -560,7 +814,7 @@
   .sp{flex:1}
   button{all:unset;cursor:pointer;box-sizing:border-box}
   .ib{width:26px;height:26px;display:grid;place-items:center;border-radius:6px;color:#9a9ea8;flex:none}
-  .ib:hover{background:#24262c;color:#fff}.ib.on{color:#4f8cff}
+  .ib:hover{background:#24262c;color:#fff}.ib.on{color:#4f8cff}.ib.dis{opacity:.3;pointer-events:none}
   .ib svg{width:15px;height:15px}
   .bd{display:flex;flex-direction:column;min-height:0;flex:1}
   .cr{display:flex;align-items:center;gap:1px;padding:5px 10px;font:11px/18px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#5c606b;white-space:nowrap;overflow:hidden;border-bottom:1px solid #24262c;flex:none}
@@ -588,13 +842,51 @@
   .emp kbd{font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#24262c;color:#d9dbe1;border-radius:4px;padding:0 5px;white-space:nowrap}
   .warn{padding:4px 12px;font-size:11px;color:#f5a524;background:#1d1a12;flex:none}
   .warn[hidden]{display:none}
+  .code.wrap{white-space:pre-wrap;word-break:break-all}
+  .toast{position:absolute;left:50%;bottom:12px;transform:translate(-50%,8px);opacity:0;pointer-events:none;background:#2e3037;color:#fff;padding:6px 12px;border-radius:7px;font-size:11.5px;box-shadow:0 6px 18px rgba(0,0,0,.35);transition:opacity .15s,transform .15s;white-space:nowrap;max-width:90%;overflow:hidden;text-overflow:ellipsis}
+  .toast.on{opacity:1;transform:translate(-50%,0)}.toast.err{background:#e5484d}
+  .emp h4{margin:0 0 4px;color:#d9dbe1;font-size:12px;font-weight:600}
+  .jsv{flex:1;display:flex;flex-direction:column;min-height:0;background:#111215;border-top:1px solid #24262c}
+  .jsv[hidden]{display:none}
+  .jsbar{display:flex;gap:8px;align-items:center;padding:7px 10px;border-bottom:1px solid #24262c;flex:none}
+  .jsq{all:unset;flex:1;min-width:0;padding:5px 9px;border-radius:6px;background:#1e1f24;color:#fff;font-size:12px}
+  .jsq:focus{box-shadow:0 0 0 1px #4f8cff}
+  .jsq::placeholder{color:#6b6f7a}
+  .jsinc{display:flex;gap:5px;align-items:center;color:#9a9ea8;font-size:11.5px;cursor:pointer;white-space:nowrap;user-select:none}
+  .jsinc input{accent-color:#4f8cff;margin:0}
+  .jsl{flex:1;overflow:auto;padding:4px 0}
+  .jsl::-webkit-scrollbar{width:10px}.jsl::-webkit-scrollbar-thumb{background:#2b2d34;border-radius:5px;border:2px solid #111215}
+  .jmsg{padding:14px 14px;color:#8b8f99}
+  .jsec{padding:8px 12px 3px;color:#6b6f7a;font-size:10.5px;text-transform:uppercase;letter-spacing:.04em}
+  .ji{display:flex;gap:8px;align-items:flex-start;padding:6px 10px 6px 12px;border-left:2px solid transparent}
+  .ji:hover{background:#16171b}.ji.on{border-left-color:#4f8cff}
+  .ji.off .jm{opacity:.6}
+  .ji>input{accent-color:#4f8cff;margin:2px 0 0;flex:none}
+  .jm{flex:1;min-width:0}
+  .jt{display:flex;gap:8px;align-items:baseline;min-width:0}
+  .jt b{color:#e6e7ea;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .jt s{color:#6b6f7a;text-decoration:none;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .jr{color:#8b8f99;font-size:11px;margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .jr em{font-style:normal;color:#9ad18b}
+  .jh{font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#9a9ea8;white-space:pre;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+  .jh u{color:#5c606b;text-decoration:none;margin-right:6px}
+  .jh mark{background:rgba(245,165,36,.25);color:#f5c46a;border-radius:2px}
+  .ja{display:flex;gap:2px;flex:none;opacity:.55}.ji:hover .ja{opacity:1}
+  .ja button{padding:1px 6px;border-radius:5px;color:#9a9ea8;font-size:11px;line-height:18px}
+  .ja button:hover{background:#2a2c33;color:#fff}
   `;
 
   const OPTS_LABELS = [
-    ['states', ':hover, :focus и др.'], ['pseudo', '::before / ::after'],
-    ['responsive', 'Все @media (адаптив)'], ['inherit', 'Наследуемое от родителя'],
-    ['ancestors', 'Родители для селекторов'], ['assets', '@font-face, @keyframes'],
-    ['minify', 'Сжатый CSS'],
+    ['states', ':hover, :focus и др.', 'Добавлять правила состояний: наведение, фокус, активная ссылка'],
+    ['pseudo', '::before / ::after', 'Добавлять псевдоэлементы, которые подходят к выбранным элементам'],
+    ['responsive', 'Все @media (адаптив)', 'Включать медиа-запросы для всех ширин экрана, а не только для текущей'],
+    ['inherit', 'Наследуемое от родителя', 'Перенести на обёртку шрифт, цвет, межстрочный интервал родителя'],
+    ['ancestors', 'Родители для селекторов', 'Добавлять пустые оболочки предков, если правило вида .page .card их требует'],
+    ['assets', '@font-face, @keyframes', 'Подтягивать используемые шрифты и анимации'],
+    ['minify', 'Сжатый CSS', 'Без отступов и переносов — меньше размер'],
+    ['wrap', 'Перенос строк', 'Переносить длинные строки в окне кода (на результат не влияет)'],
+    ['scripts', 'JS блока в результат', 'Добавлять связанные скрипты (вкладка JS) во «Всё», «Сохранить» и «Превью»; inline-обработчики onclick и т.п. сохраняются'],
+    ['jsLinks', 'Внешний JS — ссылкой', 'Подключать файлы скриптов через <script src> вместо встраивания их кода'],
   ];
 
   const host = document.createElement('blockcopy-ui');
@@ -605,7 +897,9 @@
   <div class="panel">
     <div class="hd">
       <span class="dot"></span><span class="ttl">BlockCopy</span><span class="st"></span><span class="sp"></span>
+      <button class="ib" data-a="undo" title="Отменить выбор (Ctrl+Z)">${ICON.undo}</button>
       <button class="ib" data-a="pause" title="Пауза — работа со страницей (P)">${ICON.pause}</button>
+      <button class="ib" data-a="help" title="Горячие клавиши (H или ?)">${ICON.help}</button>
       <button class="ib" data-a="opts" title="Настройки">${ICON.gear}</button>
       <button class="ib" data-a="min" title="Свернуть (двойной клик по шапке)">${ICON.min}</button>
       <button class="ib" data-a="close" title="Закрыть">${ICON.close}</button>
@@ -613,22 +907,36 @@
     <div class="bd">
       <div class="cr"></div>
       <div class="bar">
-        <div class="tabs"><button data-tab="all" class="on">Всё</button><button data-tab="html">HTML</button><button data-tab="css">CSS</button></div>
+        <div class="tabs"><button data-tab="all" class="on" title="HTML + CSS (1)">Всё</button><button data-tab="html" title="Только HTML (2)">HTML</button><button data-tab="css" title="Только CSS (3)">CSS</button><button data-tab="js" title="Связанные скрипты и поиск по JS страницы (4)">JS</button></div>
         <span class="sp"></span>
-        <button class="btn" data-a="preview" title="Открыть результат в новой вкладке">Превью</button>
-        <button class="btn" data-a="save" title="Сохранить .html">Сохранить</button>
-        <button class="btn pri" data-a="copy" title="Копировать (Ctrl+C)">Копировать</button>
+        <button class="btn" data-a="preview" title="Открыть результат во вкладке превью (V)">Превью</button>
+        <button class="btn" data-a="save" title="Скачать готовый .html (S)">Сохранить</button>
+        <button class="btn pri" data-a="copy" title="Копировать активную вкладку (Ctrl+C)">Копировать</button>
       </div>
-      <div class="opt" hidden>${OPTS_LABELS.map(([k, l]) => `<label><input type="checkbox" data-o="${k}">${l}</label>`).join('')}</div>
+      <div class="opt" hidden>${OPTS_LABELS.map(([k, l, t]) => `<label title="${t}"><input type="checkbox" data-o="${k}">${l}</label>`).join('')}</div>
       <div class="warn" hidden></div>
       <div class="emp">
-        <div><kbd>Клик</kbd> выбрать блок</div>
-        <div><kbd>Ctrl/Shift + клик</kbd> несколько · <kbd>тянуть ЛКМ</kbd> рамкой</div>
+        <h4>Как выбирать</h4>
+        <div><kbd>Клик</kbd> выбрать блок · <kbd>Ctrl + клик</kbd> добавить/убрать</div>
+        <div><kbd>Shift + клик</kbd> диапазон соседей · <kbd>тянуть ЛКМ</kbd> рамкой</div>
         <div><kbd>Двойной клик</kbd> войти внутрь · <kbd>Esc</kbd> уровень выше</div>
-        <div><kbd>Alt</kbd> самый глубокий элемент · <kbd>↑</kbd><kbd>↓</kbd> родитель / потомок</div>
-        <div><kbd>P</kbd> пауза · <kbd>Ctrl+C</kbd> копировать</div>
+        <div><kbd>Alt</kbd> самый глубокий элемент под курсором</div>
+        <div><kbd>↑</kbd><kbd>↓</kbd> родитель / потомок · <kbd>←</kbd><kbd>→</kbd> соседний блок</div>
+        <div><kbd>Ctrl+Z</kbd> отменить · <kbd>Ctrl+Shift+Z</kbd> вернуть</div>
+        <h4>Результат</h4>
+        <div><kbd>Ctrl+C</kbd> копировать · <kbd>S</kbd> сохранить · <kbd>V</kbd> превью</div>
+        <div><kbd>1</kbd>–<kbd>4</kbd> вкладки (4 — JS: связанные скрипты и поиск) · <kbd>/</kbd> поиск по JS</div>
+        <div><kbd>P</kbd> пауза · <kbd>H</kbd> эта справка</div>
       </div>
       <pre class="code" hidden></pre>
+      <div class="jsv" hidden>
+        <div class="jsbar">
+          <input class="jsq" type="search" placeholder="Найти в скриптах: функция, текст, имя файла…" spellcheck="false">
+          <label class="jsinc" title="Добавлять отмеченные скрипты во «Всё», «Сохранить» и «Превью»"><input type="checkbox" data-o="scripts">в результат</label>
+        </div>
+        <div class="jsl"></div>
+      </div>
+      <div class="toast"></div>
     </div>
   </div>`;
   document.documentElement.appendChild(host);
@@ -637,6 +945,7 @@
   const code = $('.code', root), emp = $('.emp', root), optBox = $('.opt', root), warn = $('.warn', root);
   const hovBox = $('.hov', root), scpBox = $('.scp', root), mqBox = $('.mq', root), lbl = $('.lbl', root);
   const selBoxes = [];
+  const jsv = $('.jsv', root), jsq = $('.jsq', root), jsl = $('.jsl', root);
 
   // не пускаем события панели в страницу (пузырьковая фаза)
   for (const t of ['mousedown', 'mouseup', 'click', 'dblclick', 'pointerdown', 'pointerup', 'keydown', 'keyup', 'wheel', 'contextmenu']) {
@@ -644,7 +953,7 @@
   }
 
   // ───────────────────────── отрисовка оверлея ─────────────────────────
-  let raf = 0;
+  let raf = 0, lastLbl = '';
   const sched = () => { if (!raf) raf = requestAnimationFrame(draw); };
 
   function showBox(b, r) {
@@ -655,8 +964,12 @@
   function draw() {
     raf = 0;
     const live = !state.paused;
+    if (pendingMove) {
+      const pm = pendingMove; pendingMove = null;
+      if (live && !state.drag) state.hover = targetAt(pm.x, pm.y, pm.alt);
+    }
     const sc = state.scope;
-    showBox(scpBox, live && sc && sc !== rootScope() && sc.isConnected ? rectOf(sc) : null);
+    showBox(scpBox, live && sc && sc !== state.rootScope && sc.isConnected ? rectOf(sc) : null);
     const s = state.sel.filter((e) => e.isConnected).slice(0, 600);
     while (selBoxes.length < s.length) { const b = document.createElement('div'); b.className = 'box sel'; root.insertBefore(b, panel); selBoxes.push(b); }
     selBoxes.forEach((b, i) => showBox(b, i < s.length ? rectOf(s[i]) : null));
@@ -665,7 +978,8 @@
     const hr = h ? rectOf(h) : null;
     showBox(hovBox, hr);
     if (hr) {
-      lbl.innerHTML = `<b>${esc(labelOf(h))}</b><s>${Math.round(hr.width)}×${Math.round(hr.height)}</s>`;
+      const lt = `<b>${esc(labelOf(h))}</b><s>${Math.round(hr.width)}×${Math.round(hr.height)}</s>`;
+      if (lt !== lastLbl) { lbl.innerHTML = lt; lastLbl = lt; }
       lbl.style.display = 'block';
       const ly = hr.top > 22 ? hr.top - 21 : Math.min(hr.bottom + 3, innerHeight - 20);
       lbl.style.left = Math.max(2, Math.min(hr.left, innerWidth - lbl.offsetWidth - 4)) + 'px';
@@ -676,8 +990,44 @@
   }
 
   // ───────────────────────── выделение ─────────────────────────
-  function setSel(list) { state.sel = [...new Set(list.filter(Boolean))]; changed(); }
-  function toggleSel(el) { const i = state.sel.indexOf(el); if (i >= 0) state.sel.splice(i, 1); else state.sel.push(el); changed(); }
+  const sameSel = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  function setSel(list, noHist) {
+    const next = [...new Set(list.filter(Boolean))];
+    if (sameSel(next, state.sel)) return;
+    if (!noHist) { state.hist.push(state.sel); if (state.hist.length > 100) state.hist.shift(); state.fut = []; state.jsPick.clear(); }
+    state.sel = next; changed();
+  }
+  function toggleSel(el) { const i = state.sel.indexOf(el); setSel(i >= 0 ? state.sel.filter((x) => x !== el) : [...state.sel, el]); }
+  function undo(redo) {
+    const from = redo ? state.fut : state.hist, to = redo ? state.hist : state.fut;
+    while (from.length) {
+      const prev = from.pop().filter((e) => e.isConnected);
+      if (sameSel(prev, state.sel)) continue;
+      to.push(state.sel);
+      setSel(prev, true);
+      if (prev[0]) { fixScope(prev[0]); reveal(prev[0]); }
+      toast(redo ? 'Выбор возвращён' : 'Выбор отменён');
+      return;
+    }
+    toast(redo ? 'Нечего возвращать' : 'Нечего отменять');
+  }
+  // прокрутить к блоку, если он вне экрана
+  function reveal(el) {
+    const r = rectOf(el);
+    if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  function siblingOf(x, dir) {
+    for (let s = dir < 0 ? x.previousElementSibling : x.nextElementSibling; s; s = dir < 0 ? s.previousElementSibling : s.nextElementSibling) {
+      if (SKIP_TAGS.has(s.tagName) || s === host) continue;
+      if (s.getClientRects().length || getComputedStyle(s).display === 'contents') return s;
+    }
+    return x;
+  }
+  function moveSel(fn) {
+    const next = state.sel.map(fn);
+    setSel(next);
+    if (state.sel[0]) { fixScope(state.sel[0]); reveal(state.sel[0]); state.anchor = state.sel[state.sel.length - 1]; }
+  }
   function rangeSel(el) {
     const a = state.anchor;
     if (a && a.isConnected && a.parentElement && a.parentElement === el.parentElement) {
@@ -729,6 +1079,8 @@
   const ours = (e) => e.target === host;
   const block = (e) => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };
 
+  // mousemove приходит чаще кадра — elementFromPoint считаем максимум раз за кадр (в draw)
+  let pendingMove = null;
   function onMove(e) {
     if (state.paused) return;
     const d = state.drag;
@@ -736,9 +1088,9 @@
       if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5) d.moved = true;
       if (d.moved) { d.cx = e.clientX; d.cy = e.clientY; sched(); return; }
     }
-    if (ours(e)) { if (state.hover) { state.hover = null; sched(); } return; }
-    const t = targetAt(e.clientX, e.clientY, e.altKey);
-    if (t !== state.hover) { state.hover = t; sched(); }
+    if (ours(e)) { pendingMove = null; if (state.hover) { state.hover = null; sched(); } return; }
+    pendingMove = { x: e.clientX, y: e.clientY, alt: e.altKey };
+    sched();
   }
   function onDown(e) {
     if (state.paused || ours(e) || e.button !== 0) return;
@@ -784,18 +1136,36 @@
     const mod = e.ctrlKey || e.metaKey;
     if (e.code === 'KeyP' && !mod && !e.altKey) { block(e); togglePause(); return; }
     if (state.paused) return;
+    const plain = !mod && !e.altKey;
     if (e.key === 'Escape') {
       block(e);
-      if (!scopeUp()) { if (state.sel.length) setSel([]); else destroy(); }
+      if (state.help) setHelp(false);
+      else if (!scopeUp()) { if (state.sel.length) setSel([]); else destroy(); }
     } else if (e.key === 'ArrowUp' && state.sel.length) {
       block(e);
-      const ups = state.sel.map((x) => { const p = x.parentElement; return !p || p === document.body || p === document.documentElement ? x : p; });
-      setSel(ups); fixScope(state.sel[0]);
+      moveSel((x) => { const p = x.parentElement; return !p || p === document.body || p === document.documentElement ? x : p; });
     } else if (e.key === 'ArrowDown' && state.sel.length) {
       block(e);
-      setSel(state.sel.map((x) => visibleKids(x)[0] || x)); fixScope(state.sel[0]);
+      moveSel((x) => visibleKids(x)[0] || x);
+    } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && state.sel.length) {
+      block(e);
+      moveSel((x) => siblingOf(x, e.key === 'ArrowLeft' ? -1 : 1));
+    } else if (mod && e.code === 'KeyZ') {
+      block(e); undo(e.shiftKey);
+    } else if (mod && e.code === 'KeyY') {
+      block(e); undo(true);
     } else if (mod && e.code === 'KeyC' && state.out && !String(getSelection())) {
       block(e); doCopy();
+    } else if (plain && /^Digit[1-4]$/.test(e.code)) {
+      block(e); setTab(['all', 'html', 'css', 'js'][+e.code.slice(5) - 1]);
+    } else if (plain && e.key === '/') {
+      block(e); setTab('js'); jsq.focus(); jsq.select();
+    } else if (plain && e.code === 'KeyS' && state.out) {
+      block(e); doSave();
+    } else if (plain && e.code === 'KeyV' && state.out) {
+      block(e); doPreview();
+    } else if (plain && (e.code === 'KeyH' || e.key === '?')) {
+      block(e); setHelp(!state.help);
     }
   }
   const stopOnly = (e) => { if (!state.paused && !ours(e)) e.stopPropagation(); };
@@ -838,7 +1208,7 @@
     mo.disconnect();
     for (const r of getRoots()) mo.observe(r, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'id', 'src', 'href', 'srcset'] });
     if (!state.sel.length) { compSeq++; clearTimeout(compT); state.out = null; panel.classList.remove('busy'); render(); return; }
-    schedCompute(90);
+    schedCompute(model && model.sig === sigOf(sheetList()) ? 16 : 60);
   }
   function schedCompute(delay) { clearTimeout(compT); compT = setTimeout(runCompute, delay); }
   async function runCompute() {
@@ -878,24 +1248,120 @@
 
   function currentText() {
     const o = state.out; if (!o) return '';
-    return state.tab === 'html' ? o.html : state.tab === 'css' ? o.css : o.full;
+    return state.tab === 'html' ? o.html : state.tab === 'css' ? o.css : state.tab === 'js' ? o.js : o.full;
   }
 
   function render() {
     const o = state.out;
-    emp.hidden = !!o; code.hidden = !o;
+    const isJs = state.tab === 'js' && !state.help;
+    emp.hidden = (!!o || isJs) && !state.help; code.hidden = !o || state.help || isJs; jsv.hidden = !isJs;
+    code.classList.toggle('wrap', !!state.opts.wrap);
+    $('[data-a="help"]', root).classList.toggle('on', state.help);
+    $('[data-a="undo"]', root).classList.toggle('dis', !state.hist.length);
     root.querySelectorAll('[data-a="copy"],[data-a="save"],[data-a="preview"]').forEach((b) => b.classList.toggle('dis', !o));
+    if (o && state.tab === 'js' && !o.js) $('[data-a="copy"]', root).classList.add('dis');
+    if (isJs) renderJs();
     if (!o) { stat.textContent = state.sel.length ? '…' : 'ничего не выбрано'; code.textContent = ''; warn.hidden = true; return; }
     const roots = getRoots().length;
-    stat.textContent = `${roots} ${plural(roots, 'блок', 'блока', 'блоков')} · ${o.nRules} ${plural(o.nRules, 'правило', 'правила', 'правил')} · ${kb(o.full.length)}`;
+    stat.textContent = `${roots} ${plural(roots, 'блок', 'блока', 'блоков')} · ${o.nRules} ${plural(o.nRules, 'правило', 'правила', 'правил')}`
+      + (o.jsPicked.length ? ` · ${o.jsPicked.length} JS` : '') + ` · ${kb(o.full.length)}`;
     warn.hidden = !o.failed;
     if (o.failed) warn.textContent = `Не удалось прочитать ${o.failed} CSS-файл(ов) — часть стилей может отсутствовать.`;
-    const big = o.full.length > 400000;
-    const t = state.tab;
-    code.innerHTML = t === 'html' ? (big ? esc(o.html) : hlHtml(o.html))
-      : t === 'css' ? (big ? esc(o.css) : hlCss(o.css))
-      : big ? esc(o.full) : `${hlHtml(o.html)}\n${hlHtml('<style>')}\n${hlCss(o.css)}\n${hlHtml('</style>')}`;
+    if (!isJs) code.innerHTML = highlighted(o, state.tab);
   }
+
+  // подсветка считается один раз на результат и вкладку; огромный вывод — без подсветки (дорого для DOM)
+  function highlighted(o, t) {
+    const c = o.hl || (o.hl = {});
+    if (c[t] != null) return c[t];
+    const big = o.full.length > 200000;
+    return (c[t] = t === 'html' ? (big ? esc(o.html) : hlHtml(o.html))
+      : t === 'css' ? (big ? esc(o.css) : hlCss(o.css))
+      : big ? esc(o.full) : `${hlHtml(o.html)}\n${hlHtml('<style>')}\n${hlCss(o.css)}\n${hlHtml('</style>')}` + (o.full.length > o.html.length + o.css.length + 20 ? '\n' + esc(o.full.slice(o.full.indexOf('</style>') + 9)) : ''));
+  }
+
+  // ── вкладка JS: связанные скрипты, ручной выбор, поиск по всем скриптам страницы
+  function loadJs() {
+    if (jsModel && jsModel.sig === jsSig()) { if (state.out && !state.out.jsRel) schedCompute(0); return; }
+    state.jsBusy = true;
+    ensureScripts().then(() => {
+      state.jsBusy = false;
+      if (state.sel.length) schedCompute(0); else render();
+    }).catch(() => { state.jsBusy = false; render(); });
+  }
+
+  const hesc = (x) => esc(x).replace(/"/g, '&quot;');
+  function jsItem(sc, opt) {
+    const meta = [sc.where, sc.url && !sc.loaded ? 'не скачан' : kb(sc.size), sc.module ? 'module' : '', sc.lib ? sc.lib.name : ''].filter(Boolean).join(' · ');
+    const box = opt.pick == null ? '' : `<input type="checkbox" data-pick="${hesc(sc.key)}" ${opt.pick ? 'checked' : ''} title="Включить в JS результата">`;
+    const hits = (opt.hits || []).map((h) => `<div class="jh"><u>стр. ${h.line}:${h.col}</u>${esc(h.pre)}<mark>${esc(h.mid)}</mark>${esc(h.post)}</div>`).join('');
+    return `<div class="ji ${opt.pick ? 'on' : opt.pick === false ? 'off' : ''}" data-k="${hesc(sc.key)}">${box}
+      <div class="jm"><div class="jt"><b title="${hesc(sc.url || sc.name)}">${esc(sc.name)}</b><s>${esc(meta)}</s></div>
+      ${opt.info ? `<div class="jr" title="${hesc(opt.infoTitle || '')}">${opt.info}</div>` : ''}${hits}</div>
+      <div class="ja"><button data-ja="open" title="${sc.url ? 'Открыть файл в новой вкладке' : 'Открыть код в новой вкладке'}">↗</button><button data-ja="url" title="Копировать адрес файла">URL</button><button data-ja="copy" title="Копировать код файла">Код</button></div></div>`;
+  }
+
+  function renderJs() {
+    if (!jsModel && !state.jsBusy) loadJs();
+    if (state.jsBusy || !jsModel) { jsl.innerHTML = '<div class="jmsg">Загружаю скрипты страницы…</div>'; return; }
+    const jm = jsModel, q = state.jsq.trim(), o = state.out;
+    if (!jm.list.length) { jsl.innerHTML = '<div class="jmsg">На странице нет скриптов.</div>'; return; }
+    const picked = new Set(o && o.jsPicked ? o.jsPicked : []);
+    const pickOf = (sc) => (o && o.jsRel ? picked.has(sc) : null);
+    let h = '';
+    if (q) {
+      const res = searchScripts(jm, q);
+      const total = res.reduce((a, r) => a + r.count, 0);
+      h += `<div class="jsec">«${esc(q)}»: ${res.length} ${plural(res.length, 'файл', 'файла', 'файлов')}, ${total >= 999 ? '999+' : total} ${plural(total, 'совпадение', 'совпадения', 'совпадений')}</div>`;
+      if (!res.length) h += '<div class="jmsg">Ничего не найдено. Ищется подстрока без учёта регистра в коде и в адресах файлов.</div>';
+      for (const r of res) h += jsItem(r.s, { pick: pickOf(r.s), info: r.inName && !r.count ? 'совпадение в имени файла' : `${r.count >= 999 ? '999+' : r.count} ${plural(r.count, 'совпадение', 'совпадения', 'совпадений')}`, hits: r.hits });
+    } else if (o && o.jsRel) {
+      const rel = [...o.jsRel].sort((a, b) => b[1].score - a[1].score);
+      const relSet = new Set(o.jsRel.keys());
+      h += `<div class="jsec">Связаны с блоком: ${rel.length}${rel.length ? ' · отметьте, что взять' : ''}</div>`;
+      if (!rel.length) h += '<div class="jmsg">Скриптов, упоминающих классы, id или data-атрибуты блока, не найдено. Обработчики, навешанные без селекторов, определить нельзя — поищите по коду выше.</div>';
+      for (const [sc, r] of rel) h += jsItem(sc, { pick: picked.has(sc), info: r.why.slice(0, 8).map((w) => `<em>${esc(w)}</em>`).join(', '), infoTitle: r.why.join(', ') });
+      const rest = jm.list.filter((x) => !relSet.has(x));
+      if (rest.length) {
+        h += `<div class="jsec">Остальные скрипты страницы: ${rest.length}</div>`;
+        for (const sc of rest) h += jsItem(sc, { pick: picked.has(sc) });
+      }
+    } else {
+      h += `<div class="jsec">Скрипты страницы: ${jm.list.length}</div><div class="jmsg" style="padding-top:2px">Выберите блок — покажу связанные с ним. Поиск работает и без выбора.</div>`;
+      for (const sc of jm.list) h += jsItem(sc, {});
+    }
+    const st = jsl.scrollTop;
+    jsl.innerHTML = h;
+    jsl.scrollTop = st;
+  }
+
+  let jsqT = 0;
+  jsq.addEventListener('input', () => { clearTimeout(jsqT); jsqT = setTimeout(() => { state.jsq = jsq.value; renderJs(); }, 150); });
+  jsq.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); if (jsq.value) { jsq.value = ''; state.jsq = ''; renderJs(); } else jsq.blur(); }
+  });
+  jsl.addEventListener('change', (e) => {
+    const k = e.target.dataset.pick; if (!k) return;
+    state.jsPick.set(k, e.target.checked);
+    schedCompute(0);
+  });
+  jsl.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-ja]'); if (!b || !jsModel) return;
+    const sc = jsModel.list.find((x) => x.key === b.closest('[data-k]').dataset.k); if (!sc) return;
+    const a = b.dataset.ja;
+    if (a === 'open') {
+      const u = sc.url || URL.createObjectURL(new Blob([sc.text], { type: 'text/plain;charset=utf-8' }));
+      window.open(u, '_blank', 'noopener');
+      if (!sc.url) setTimeout(() => URL.revokeObjectURL(u), 60000);
+    } else if (a === 'url') {
+      const ok = await writeClipboard(sc.url || `${location.href} · ${sc.name}`);
+      toast(ok ? (sc.url ? 'Адрес файла скопирован' : 'Это inline-скрипт: скопирован адрес страницы') : 'Не удалось скопировать', !ok);
+    } else if (a === 'copy') {
+      if (!sc.text) { toast(sc.huge ? 'Файл больше 6 МБ — откройте его по ↗' : 'Код файла не удалось скачать', true); return; }
+      const ok = await writeClipboard(sc.text);
+      toast(ok ? `Код ${sc.name} скопирован · ${kb(sc.text.length)}` : 'Не удалось скопировать', !ok);
+    }
+  });
 
   function renderCrumbs() {
     const chain = [];
@@ -923,12 +1389,32 @@
     let ok = false; try { ok = document.execCommand('copy'); } catch { /* */ }
     ta.remove(); return ok;
   }
-  function flash(btn, txt) { const old = btn.textContent; btn.textContent = txt; setTimeout(() => (btn.textContent = old), 1100); }
+  function flash(btn, txt) {
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+    btn.textContent = txt; clearTimeout(btn._t);
+    btn._t = setTimeout(() => (btn.textContent = btn.dataset.label), 1100);
+  }
+  let toastT = 0;
+  function toast(msg, err) {
+    const t = $('.toast', root);
+    t.textContent = msg; t.classList.toggle('err', !!err); t.classList.add('on');
+    clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), err ? 3500 : 1600);
+  }
+  const TAB_NAMES = { all: 'HTML + CSS', html: 'HTML', css: 'CSS', js: 'JS' };
 
   async function doCopy() {
-    const ok = await writeClipboard(currentText());
+    const text = currentText();
+    const ok = await writeClipboard(text);
     flash($('[data-a="copy"]', root), ok ? 'Скопировано ✓' : 'Ошибка');
+    toast(ok ? `Скопировано: ${TAB_NAMES[state.tab]} · ${kb(text.length)}` : 'Браузер не дал доступ к буферу обмена', !ok);
   }
+  function setTab(t) {
+    state.tab = t;
+    root.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('on', x.dataset.tab === t));
+    if (t === 'js') loadJs();
+    render(); saveUI();
+  }
+  function setHelp(v) { state.help = v; render(); }
   function docHtml() {
     const o = state.out;
     return `<!doctype html>\n<html lang="${document.documentElement.lang || 'ru'}">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>BlockCopy — ${esc(location.hostname)}</title>\n</head>\n<body>\n${o.full}\n</body>\n</html>\n`;
@@ -940,25 +1426,29 @@
     const a = document.createElement('a'); a.href = url; a.download = name; root.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
     flash($('[data-a="save"]', root), 'Сохранено ✓');
+    toast('Файл: ' + name);
   }
   async function doPreview() {
     try {
-      await chrome.storage.local.set({ blockcopy_preview: docHtml() });
+      const o = state.out;
+      await chrome.storage.local.set({
+        blockcopy_preview: docHtml(),
+        blockcopy_preview_parts: { html: o.html, css: o.css, js: state.opts.scripts ? o.js : '', title: location.hostname, url: location.href, at: Date.now() },
+      });
       chrome.runtime.sendMessage({ t: 'preview' });
-    } catch { flash($('[data-a="preview"]', root), 'Ошибка'); }
+      toast('Превью открыто в соседней вкладке');
+    } catch { flash($('[data-a="preview"]', root), 'Ошибка'); toast('Не удалось открыть превью — перезагрузите страницу', true); }
   }
 
   root.addEventListener('click', (e) => {
     const b = e.target.closest('[data-a],[data-tab]');
     if (!b) return;
-    if (b.dataset.tab) {
-      state.tab = b.dataset.tab;
-      root.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('on', x === b));
-      render(); saveUI(); return;
-    }
+    if (b.dataset.tab) { setTab(b.dataset.tab); return; }
     const a = b.dataset.a;
     if (a === 'close') destroy();
     else if (a === 'pause') togglePause();
+    else if (a === 'help') setHelp(!state.help);
+    else if (a === 'undo') undo(false);
     else if (a === 'min') setMin(!state.ui.min);
     else if (a === 'opts') { optBox.hidden = !optBox.hidden; b.classList.toggle('on', !optBox.hidden); }
     else if (a === 'copy') doCopy();
@@ -966,11 +1456,14 @@
     else if (a === 'preview') doPreview();
   });
 
-  optBox.addEventListener('change', (e) => {
-    const k = e.target.dataset.o; if (!k) return;
+  root.addEventListener('change', (e) => {
+    const k = e.target.dataset && e.target.dataset.o; if (!k) return;
     state.opts[k] = e.target.checked;
-    if (k === 'responsive') { model = null; modelP = null; }
+    root.querySelectorAll(`[data-o="${k}"]`).forEach((i) => (i.checked = e.target.checked));
+    if (k === 'scripts' && e.target.checked) toast('Связанный JS будет добавлен в результат');
     saveUI();
+    if (UI_ONLY_OPTS.has(k)) { render(); return; }
+    if (k === 'responsive') { model = null; modelP = null; }
     if (state.sel.length) schedCompute(0);
   });
 
@@ -983,14 +1476,21 @@
     state.ui.x = x; state.ui.y = y;
   }
   function setMin(v) { state.ui.min = v; panel.classList.toggle('min', v); place(state.ui.x, state.ui.y); saveUI(); }
-  function onResize() { place(state.ui.x, state.ui.y); sched(); }
+  function onResize() { place(state.ui.x, state.ui.y); rootScope(); sched(); }
 
   hd.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || e.target.closest('button')) return;
     e.preventDefault();
     const r = panel.getBoundingClientRect(), ox = e.clientX - r.left, oy = e.clientY - r.top;
     hd.setPointerCapture(e.pointerId);
-    const mv = (ev) => place(ev.clientX - ox, ev.clientY - oy);
+    const SNAP = 14;
+    const mv = (ev) => {
+      let x = ev.clientX - ox, y = ev.clientY - oy;
+      const w = panel.offsetWidth, h = panel.offsetHeight;
+      if (x < SNAP) x = 0; else if (innerWidth - (x + w) < SNAP) x = innerWidth - w;
+      if (y < SNAP) y = 0; else if (innerHeight - (y + h) < SNAP) y = innerHeight - h;
+      place(x, y);
+    };
     const up = () => { hd.removeEventListener('pointermove', mv); hd.removeEventListener('pointerup', up); saveUI(); };
     hd.addEventListener('pointermove', mv); hd.addEventListener('pointerup', up);
   });
@@ -1015,7 +1515,7 @@
     panel.classList.toggle('min', !!u.min);
     place(u.x == null ? innerWidth - u.w - 16 : u.x, u.y);
     root.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('on', x.dataset.tab === state.tab));
-    optBox.querySelectorAll('[data-o]').forEach((i) => (i.checked = !!state.opts[i.dataset.o]));
+    root.querySelectorAll('[data-o]').forEach((i) => (i.checked = !!state.opts[i.dataset.o]));
   }
 
   // ───────────────────────── старт / стоп ─────────────────────────
@@ -1039,6 +1539,8 @@
   render();
   ro.observe(panel);
   try { chrome.runtime.sendMessage({ t: 'badge', on: true }); } catch { /* */ }
+  // модель стилей строим заранее, пока пользователь наводит курсор, — первый клик сразу даёт результат
+  (window.requestIdleCallback || setTimeout)(() => { if (host.isConnected) ensureModel().catch(() => {}); }, { timeout: 600 });
   try {
     chrome.storage.local.get('blockcopy_ui').then(({ blockcopy_ui: s }) => {
       if (!s || !host.isConnected) return;
