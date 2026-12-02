@@ -14,6 +14,8 @@
   .grp button { padding: 3px 9px; border-radius: 5px; }
   button:hover { background: #2a2c33; color: #fff; }
   button.on { background: #2e3037; color: #fff; }
+  #js.on { color: #9ad18b; }
+  [hidden] { display: none !important; }
   button.pri { background: #4f8cff; color: #fff; }
   button.pri:hover { background: #6a9eff; }
   button:focus-visible, input:focus-visible { outline: 2px solid #4f8cff; outline-offset: 1px; }
@@ -44,12 +46,13 @@
     <div class="grp" id="bgs" title="Фон под блоком (B — переключить)">
       <button data-bg="light">Белый</button><button data-bg="dark">Тёмный</button><button data-bg="checker">Шахматка</button>
     </div>
+    <button id="js" hidden></button>
     <span class="sep"></span>
     <button id="copy" title="Скопировать HTML + CSS (Ctrl+C)">Копировать</button>
     <button id="dl" title="Скачать .html (Ctrl+S)">Скачать</button>
     <button id="pen" class="pri" title="Открыть в CodePen для правки">CodePen ↗</button>
   </div>
-  <div class="stage" id="stage"><iframe id="f" sandbox="allow-same-origin" title="Результат"></iframe></div>
+  <div class="stage" id="stage"><iframe id="f" title="Результат"></iframe></div>
   <div class="toast" id="toast"></div>
   <script src="preview.js"></script>
 </body>

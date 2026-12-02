@@ -1,7 +1,30 @@
 // BlockCopy — страница превью: ширина, фон, копирование, скачивание, CodePen. Обновляется сама при новом «Превью».
 const $ = (s) => document.querySelector(s);
 const frame = $('#f'), stage = $('#stage');
-let doc = '', parts = null;
+let doc = '', parts = null, hasJs = false;
+const EMPTY = '<p style="font:14px system-ui;padding:20px;color:#888">Нет данных для превью. Выберите блок в BlockCopy и нажмите «Превью».</p>';
+
+// Документ рисуется в sandbox.html (своя политика безопасности: скрипты блока могут работать,
+// но без доступа к расширению). При каждом показе фрейм перезагружается — скрипты стартуют заново.
+let pending = false;
+function show() {
+  pending = true;
+  frame.src = 'sandbox.html?' + Date.now();
+}
+frame.addEventListener('load', () => {
+  if (!pending) return; // повторный load после document.write внутри песочницы
+  pending = false;
+  frame.contentWindow.postMessage({ t: 'doc', doc: doc || EMPTY, js: runJs(), bg: BG_CSS[curBg] }, '*');
+  updSize();
+});
+const runJs = () => store.get('js', '1') === '1';
+function setJs(v) {
+  store.set('js', v ? '1' : '0');
+  const b = $('#js');
+  b.textContent = v ? 'JS: вкл' : 'JS: выкл';
+  b.classList.toggle('on', v);
+  b.title = v ? 'Скрипты блока выполняются (J — выключить)' : 'Скрипты блока не выполняются (J — включить)';
+}
 
 const store = {
   get(k, d) { try { return localStorage.getItem('bc_' + k) || d; } catch { return d; } },
@@ -18,7 +41,9 @@ function load() {
   chrome.storage.local.get(['blockcopy_preview', 'blockcopy_preview_parts']).then((r) => {
     doc = r.blockcopy_preview || '';
     parts = r.blockcopy_preview_parts || null;
-    frame.srcdoc = doc || '<p class="empty" style="font:14px system-ui;padding:20px;color:#888">Нет данных для превью. Выберите блок в BlockCopy и нажмите «Превью».</p>';
+    hasJs = /<script\b|\son[a-z]+\s*=/i.test(doc);
+    $('#js').hidden = !hasJs;
+    show();
     const info = $('#info');
     info.textContent = '';
     if (doc) {
@@ -54,9 +79,7 @@ const BG_CSS = {
   checker: '#fff repeating-conic-gradient(#e9e9ee 0 25%, #fff 0 50%) 0 0 / 16px 16px',
 };
 let curBg = 'light';
-function applyBg() {
-  try { const h = frame.contentDocument && frame.contentDocument.documentElement; if (h) h.style.setProperty('background', BG_CSS[curBg], 'important'); } catch { /* */ }
-}
+function applyBg() { if (doc) show(); }
 function setBg(bg) {
   curBg = BGS.includes(bg) ? bg : 'light';
   BGS.forEach((b) => stage.classList.toggle(b, b === curBg));
@@ -67,7 +90,7 @@ function setBg(bg) {
 
 async function copy() {
   if (!parts) return;
-  const text = `${parts.html}\n<style>\n${parts.css}\n</style>`;
+  const text = `${parts.html}\n<style>\n${parts.css}\n</style>` + (parts.js ? '\n' + parts.js : '');
   try { await navigator.clipboard.writeText(text); toast('Скопировано'); } catch { toast('Не удалось скопировать'); }
 }
 function download() {
@@ -86,7 +109,7 @@ function codepen() {
   f.method = 'POST'; f.action = 'https://codepen.io/pen/define'; f.target = '_blank';
   const i = document.createElement('input');
   i.type = 'hidden'; i.name = 'data';
-  i.value = JSON.stringify({ title: 'BlockCopy · ' + (parts.title || ''), html: parts.html, css: parts.css, editors: '110' });
+  i.value = JSON.stringify({ title: 'BlockCopy · ' + (parts.title || ''), html: parts.html + (parts.js ? '\n' + parts.js : ''), css: parts.css, editors: parts.js ? '111' : '110' });
   f.append(i); document.body.append(f); f.submit(); f.remove();
 }
 
@@ -100,6 +123,7 @@ $('#custom').addEventListener('keydown', (e) => {
 $('#copy').onclick = copy;
 $('#dl').onclick = download;
 $('#pen').onclick = codepen;
+$('#js').onclick = () => { setJs(!runJs()); show(); };
 
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT') return;
@@ -107,16 +131,19 @@ document.addEventListener('keydown', (e) => {
   if (mod && e.code === 'KeyS') { e.preventDefault(); download(); }
   else if (mod && e.code === 'KeyC' && !String(getSelection())) { e.preventDefault(); copy(); }
   else if (!mod && /^Digit[1-4]$/.test(e.code)) setWidth(['375', '768', '1280', '100%'][+e.code.slice(5) - 1]);
+  else if (!mod && e.code === 'KeyJ' && hasJs) { setJs(!runJs()); show(); }
   else if (!mod && e.code === 'KeyB') setBg(BGS[(BGS.indexOf(curBg) + 1) % BGS.length]);
 });
 
 addEventListener('resize', updSize);
 frame.addEventListener('transitionend', updSize);
-frame.addEventListener('load', applyBg);
+
 chrome.storage.onChanged.addListener((ch, area) => {
   if (area === 'local' && ch.blockcopy_preview) { load(); toast('Превью обновлено'); }
 });
 
 setWidth(store.get('w', '100%'));
-setBg(store.get('bg', 'light'));
+curBg = BGS.includes(store.get('bg')) ? store.get('bg') : 'light';
+setBg(curBg);
+setJs(runJs());
 load();
