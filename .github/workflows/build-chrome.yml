@@ -1,0 +1,47 @@
+name: Build Chrome extension
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate and stage extension
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib, shutil, os
+          manifest = json.loads(pathlib.Path("manifest.json").read_text(encoding="utf-8"))
+          assert manifest["manifest_version"] == 3
+          version = manifest["version"]
+          target = pathlib.Path("dist")
+          target.mkdir(exist_ok=True)
+          for name in ("manifest.json", "background.js", "content.js", "preview.html", "preview.js"):
+              shutil.copy2(name, target / name)
+          shutil.copytree("icons", target / "icons", dirs_exist_ok=True)
+          for name in manifest.get("icons", {}).values():
+              assert (target / name).is_file(), name
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"version={version}", file=out)
+          PY
+          node --check dist/background.js
+          node --check dist/content.js
+          node --check dist/preview.js
+
+      - name: Upload Chrome extension ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlockCopy-Chrome-v${{ steps.package.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
